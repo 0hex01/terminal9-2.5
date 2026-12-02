@@ -107,6 +107,24 @@ connections, and clears old grants. `9sandbox-net status` reports `off`,
 `pending` or `on`. With no host default route at startup, the sandbox works
 offline; reopen it when an uplink exists to request access.
 
+### Privileged-helper trust notes
+
+Two accepted properties of the root helper surface are worth knowing:
+
+- `enter` (the file-capability binary that joins a pane's network namespace)
+  is a **per-user** capability, not per-pane: any process running as your
+  uid can ask the broker for the namespace FD of any of *your* panes. It
+  grants network-namespace membership only — no filesystem, cgroup, or
+  privilege escalation — and the broker verifies the peer uid on every
+  request.
+- The broker control socket
+  (`/run/terminal9-network/control`) is world-connectable so panes owned by
+  any local user can activate their own broker instance. Connections are
+  capped (`MaxConnections=64`, `MaxConnectionsPerSource=16`) and every
+  request is bound to the connecting uid via `SO_PEERCRED`, so one user
+  cannot affect another's panes — but on shared multi-user systems a local
+  account can still consume broker resources.
+
 This is process and filesystem isolation, not a virtual machine or a CPU
 or process-count quota. It shares the host kernel. Do not type host credentials
 into the sandbox shell or paste files or secrets you intend to keep outside it.

@@ -8,8 +8,11 @@ import sys
 if len(sys.argv) != 2 or sys.argv[1] not in ("disable", "enable", "status"):
     sys.exit("Usage: terminal9-networkctl {disable|enable|status}")
 action = sys.argv[1]
-path = os.environ.get("TERMINAL9_MODE_SOCK") or \
-    f"/run/terminal9-network/mode-{os.stat('/proc/self/ns/net').st_ino}"
+# The broker's mode socket is pane-unique and only reachable via the path
+# launch.py exports; there is no safe way to rediscover it from outside.
+path = os.environ.get("TERMINAL9_MODE_SOCK")
+if not path:
+    sys.exit("No active Terminal9 broker for this pane.")
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
     try:
         s.settimeout(5)

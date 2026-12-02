@@ -1092,7 +1092,7 @@ static GtkWidget *make_leaf(int mode = PANE_REGULAR, const char *workspace = nul
                 return;
             const char *path = static_cast<const char *>(data);
             gui_log("sandbox workspace cleanup: rm -rf %s", path);
-            g_autofree gchar *cmd = g_strdup_printf("/bin/rm -rf -- '%s'", path);
+            g_autofree gchar *cmd = g_strdup_printf("/bin/rm -rf -- %s", g_shell_quote(path));
             g_spawn_command_line_async(cmd, nullptr);
             g_free(const_cast<char*>(path));
         }), g_strdup(ws));
@@ -1485,10 +1485,30 @@ static bool pane_confirm(GtkWidget *leaf, const char *question, const char *deta
     return result == GTK_RESPONSE_OK && gtk_widget_get_realized(leaf);
 }
 
+// Workspace dirs currently bind-mounted by live sandbox panes across every
+// tab. Pickers must not offer these: deleting one would empty a running
+// sandbox's /work, and opening one twice would double-bind the same host dir.
+static GPtrArray *live_sandbox_dirs(void)
+{
+    GPtrArray *dirs = g_ptr_array_new_with_free_func(g_free);
+    GtkNotebook *nb = GTK_NOTEBOOK(app.notebook);
+    for (gint i = 0; i < gtk_notebook_get_n_pages(nb); ++i) {
+        GList *l = page_leaves(gtk_notebook_get_nth_page(nb, i));
+        for (GList *it = l; it; it = it->next) {
+            const char *d = static_cast<const char *>(
+                g_object_get_data(G_OBJECT(it->data), "sandbox-dir"));
+            if (d)
+                g_ptr_array_add(dirs, g_strdup(d));
+        }
+        g_list_free(l);
+    }
+    return dirs;
+}
+
 // Populate a GtkComboBoxText with saved sandboxes ("name — created") and
-// return a parallel GPtrArray of workspace dirs. `exclude` skips one path
-// (the live workspace must never be listed for deletion).
-static GPtrArray *saved_sandbox_list(GtkWidget *combo, const char *exclude)
+// return a parallel GPtrArray of workspace dirs. `exclude` lists workspace
+// paths to skip (live panes — see live_sandbox_dirs).
+static GPtrArray *saved_sandbox_list(GtkWidget *combo, GPtrArray *exclude)
 {
     GPtrArray *paths = g_ptr_array_new_with_free_func(g_free);
     g_autofree gchar *root = sandbox_root();
@@ -1496,8 +1516,17 @@ static GPtrArray *saved_sandbox_list(GtkWidget *combo, const char *exclude)
         const gchar *n;
         while ((n = g_dir_read_name(d))) {
             g_autofree gchar *cdir = g_build_filename(root, n, nullptr);
-            if (exclude && g_strcmp0(cdir, exclude) == 0)
-                continue;
+            if (exclude) {
+                gboolean skip = FALSE;
+                for (guint i = 0; i < exclude->len; ++i)
+                    if (g_strcmp0(cdir, static_cast<const char *>(
+                            g_ptr_array_index(exclude, i))) == 0) {
+                        skip = TRUE;
+                        break;
+                    }
+                if (skip)
+                    continue;
+            }
             g_autofree gchar *conf = sandbox_conf_path(cdir);
             if (!g_file_test(conf, G_FILE_TEST_IS_REGULAR))
                 continue;
@@ -1637,6 +1666,17 @@ static const char *pane_action(GtkWidget *leaf, char op)
             return "Save canceled";
         g_autofree gchar *root = sandbox_root();
         g_autofree gchar *target = g_build_filename(root, raw, nullptr);
+        if (g_strcmp0(dir, target) == 0) {
+            // Saving under the workspace's existing name (the dialog default):
+            // there is nothing to move. rm -rf + mv here would delete the live
+            // bind-mounted workspace and then fail — mark it saved instead.
+            sandbox_conf_set(target, "name", raw);
+            sandbox_conf_set(target, "saved", "1");
+            g_object_set_data(G_OBJECT(leaf), "sandbox-kept", GINT_TO_POINTER(1));
+            static char same[512];
+            g_snprintf(same, sizeof same, "Sandbox saved as '%s'", raw);
+            return same;
+        }
         if (g_file_test(target, G_FILE_TEST_EXISTS) &&
             !pane_confirm(leaf, "Replace saved sandbox?",
                 "A saved sandbox with this name already exists; its workspace will be deleted."))
@@ -1680,7 +1720,9 @@ static const char *pane_action(GtkWidget *leaf, char op)
                 return "Canceled";
         }
         GtkWidget *combo = gtk_combo_box_text_new();
-        GPtrArray *paths = saved_sandbox_list(combo, nullptr);
+        GPtrArray *live = live_sandbox_dirs();
+        GPtrArray *paths = saved_sandbox_list(combo, live);
+        g_ptr_array_unref(live);
         if (paths->len == 0) {
             g_ptr_array_unref(paths);
             g_object_unref(combo);
@@ -1726,13 +1768,13 @@ static const char *pane_action(GtkWidget *leaf, char op)
         return msg;
     }
     if (op == 'D') {
-        // Delete a saved sandbox workspace. The live workspace of this pane
-        // is excluded — deleting a bind-mounted directory would empty the
-        // running sandbox too.
-        const char *cur = static_cast<const char *>(
-            g_object_get_data(G_OBJECT(leaf), "sandbox-dir"));
+        // Delete a saved sandbox workspace. Every live sandbox workspace —
+        // in this pane and all others — is excluded: deleting a
+        // bind-mounted directory would silently empty a running sandbox.
         GtkWidget *combo = gtk_combo_box_text_new();
-        GPtrArray *paths = saved_sandbox_list(combo, cur);
+        GPtrArray *live = live_sandbox_dirs();
+        GPtrArray *paths = saved_sandbox_list(combo, live);
+        g_ptr_array_unref(live);
         if (paths->len == 0) {
             g_ptr_array_unref(paths);
             g_object_unref(combo);
@@ -1767,7 +1809,7 @@ static const char *pane_action(GtkWidget *leaf, char op)
         if (!pane_confirm(leaf, "Delete saved sandbox?", detail))
             return "Delete canceled";
         gui_log("sandbox delete: rm -rf %s", chosen);
-        g_autofree gchar *cmd = g_strdup_printf("/bin/rm -rf -- '%s'", chosen);
+        g_autofree gchar *cmd = g_strdup_printf("/bin/rm -rf -- %s", g_shell_quote(chosen));
         g_spawn_command_line_async(cmd, nullptr);
         static char msg[512];
         g_snprintf(msg, sizeof msg, "Sandbox '%s' deleted",
