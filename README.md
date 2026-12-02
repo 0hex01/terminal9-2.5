@@ -2,8 +2,9 @@
 
 Terminal9 is a Linux terminal emulator written in C++ with GTK 3 and VTE. It
 supports tabs, nested split panes, scrollback, Bash history suggestions, and —
-new in 2.4 — per-pane network isolation with explicit connection approval,
-encrypted command history, private-output mode, and an offline sandbox mode.
+new in 2.4, extended in 2.5 — per-pane network isolation with explicit
+connection approval, encrypted command history, private-output mode, and an
+offline sandbox mode with a host share folder and `.deb` extraction.
 
 ## Install (Debian/Ubuntu amd64)
 
@@ -12,7 +13,7 @@ integration, and the privileged network broker, and declares its own
 dependencies:
 
 ```sh
-sudo apt install ./terminal9_2.4_amd64.deb
+sudo apt install ./terminal9_2.5_amd64.deb
 ```
 
 That single command installs everything and activates the network broker
@@ -70,7 +71,10 @@ grants.
 | *(default)* | Regular pane: host network, host loopback reachable, per-pane cgroup-scoped approval |
 | `9netns` | Move pane into its own network namespace (pasta); `127.0.0.1` becomes pane-local |
 | `9netns off` | Return the pane to the host network |
-| `9sandbox` | Replace the pane with an offline bubblewrap sandbox (private namespaces, empty `/work` home) |
+| `9sandbox` | Replace the pane with an offline bubblewrap sandbox (private namespaces, workspace-backed `/work`) |
+| `9save` | Name and keep the current sandbox's workspace |
+| `9open` | Reopen a saved sandbox in this pane |
+| `9delete` | Permanently delete a saved sandbox |
 | `9sandbox-net on` | Request network in the sandbox via host-side sudo approval |
 | `9sandbox-net off` | Block sandbox traffic immediately |
 | `9sandbox-net status` | Report `off`, `pending`, or `on` |
@@ -80,7 +84,20 @@ grants.
 
 The same moves are available under the **Terminal** menu. See
 [NETWORK.md](NETWORK.md) for the security model, boundaries, and
-troubleshooting.
+troubleshooting, and [SANDBOX.md](SANDBOX.md) for the sandbox filesystem,
+share folder, networking, and `9install` details.
+
+## Sandboxed panes
+
+`9sandbox` replaces one pane with an offline bubblewrap sandbox: private
+namespaces, no host home or session state, read-only system binds, and a
+real host **workspace** under `~/.local/share/terminal9/sandboxes/` backing
+`/work`, `/work/share`, `/usr/local`, `/opt`, and `/srv` — so files and
+installs persist when you `9save` the sandbox and `9open` it later.
+Unsaved workspaces are deleted when the pane closes. Inside the sandbox,
+`9install file.deb` extracts packages without root. The package also
+ships a bundled **example** saved sandbox (open it with `9open`) containing
+a small `sysmon` monitor at `/work/sysmon`. See [SANDBOX.md](SANDBOX.md).
 
 ## Encrypted command history
 
@@ -122,7 +139,7 @@ sudo apt install build-essential pkg-config libgtk-3-dev libvte-2.91-dev \
   nftables iproute2 passt libcap2-bin sudo bubblewrap python3-cryptography
 make
 ./terminal9
-make package   # builds terminal9_2.4_amd64.deb
+make package   # builds terminal9_2.5_amd64.deb
 ```
 
 For source installs that need the network broker without the deb, run

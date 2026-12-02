@@ -64,8 +64,8 @@ Run it from the build tree without installing:
 
 ```sh
 make package
-# produces ./terminal9_2.4_amd64.deb
-sudo apt install ./terminal9_2.4_amd64.deb
+# produces ./terminal9_2.5_amd64.deb
+sudo apt install ./terminal9_2.5_amd64.deb
 ```
 
 The package is self-contained: it ships the full network stack, systemd units,

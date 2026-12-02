@@ -12,7 +12,10 @@ Terminal9 offers three pane network modes:
   pane's shell with one inside its own Linux network namespace via pasta.
   `127.0.0.1` is then the pane's own loopback, not the host's.
 - **`9sandbox` (or "Replace with Sandbox")** adds a bubblewrap filesystem
-  sandbox on top of the namespace, offline by default.
+  sandbox on top of the namespace, offline by default. The sandbox has a
+  persistent host workspace (save it with `9save`, reopen with `9open`),
+  writable install prefixes, and `9install` for rootless `.deb` extraction
+  — see [SANDBOX.md](SANDBOX.md).
 
 For a new outbound destination, Terminal9
 shows the protocol, numeric IP, port (for TCP/UDP), and pane ID. Decline or
@@ -35,8 +38,8 @@ dependencies, and its maintainer scripts grant the required file capability and
 enable the broker socket. Installing is a single step:
 
 ```sh
-sudo apt install ./terminal9_2.4_amd64.deb
-# or: sudo dpkg -i terminal9_2.4_amd64.deb
+sudo apt install ./terminal9_2.5_amd64.deb
+# or: sudo dpkg -i terminal9_2.5_amd64.deb
 ```
 
 `apt`/`dpkg` pulls in `python3`, `python3-gi`, `python3-netfilterqueue`,

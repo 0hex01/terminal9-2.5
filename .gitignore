@@ -8,7 +8,7 @@ __pycache__/
 /terminal9_*.deb
 !/terminal9_2.1_amd64.deb
 !/terminal9_2.2_amd64.deb
-!/terminal9_2.4_amd64.deb
+!/terminal9_2.5_amd64.deb
 
 # Office editor lock files
 .~lock.*#

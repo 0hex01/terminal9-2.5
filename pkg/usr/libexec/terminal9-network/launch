@@ -168,7 +168,8 @@ def monitor(sock, pane):
             show()
         return True
 
-    def pane_closed(*_):
+    def pane_closed(fd, condition):
+        log(f"monitor pane_closed pane={pane} fd={fd} cond=0x{condition:x}")
         sock.close()
         Gtk.main_quit()
         return False
@@ -177,6 +178,7 @@ def monitor(sock, pane):
     try:
         Gtk.main()
     finally:
+        log(f"monitor exiting pane={pane}")
         if auth is not None and auth.poll() is None:
             try:
                 os.killpg(auth.pid, signal.SIGTERM)
@@ -250,7 +252,7 @@ def run():
     args = sys.argv[2:] if isolated else sys.argv[1:]
     if sandbox:
         mode = reply.get("mode")
-        if not isinstance(mode, str) or not re.fullmatch(r"/run/terminal9-network/mode-[0-9]+", mode):
+        if not isinstance(mode, str) or not re.fullmatch(r"/run/terminal9-network/mode-[a-z0-9_-]+", mode):
             raise RuntimeError(f"network broker returned an invalid sandbox control path: {mode!r}")
         ui = os.environ.get("TERMINAL9_PANE_SOCKET")
         if not ui:
@@ -263,8 +265,23 @@ def run():
                    if not os.path.exists(path)]
         if missing:
             raise RuntimeError("sandbox prerequisites are missing: " + ", ".join(missing))
-        args = sandbox_command(mode, ui)
-        log(f"sandbox command prepared pane={pane} mode={mode} ui={ui}")
+        workspace = os.environ.get("TERMINAL9_SANDBOX_DIR") or os.environ.get(
+            "TERMINAL9_SANDBOX_SHARE")
+        conf = read_sandbox_conf(workspace) if workspace else {}
+        args = sandbox_command(mode, ui, workspace)
+        log(f"sandbox command prepared pane={pane} mode={mode} ui={ui} ws={workspace}")
+        if conf.get("net") == "on":
+            # The saved sandbox had networking enabled: re-request it so the
+            # host-side approval dialog appears again (fresh sudo auth is
+            # still required — the sandbox cannot approve itself).
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as m:
+                    m.settimeout(5)
+                    m.connect(mode)
+                    m.sendall(b"net-on")
+                    log(f"sandbox net restore reply: {m.recv(64)!r}")
+            except OSError as e:
+                log(f"sandbox net restore failed: {e}")
     elif not args or not args[0].startswith("/"):
         raise RuntimeError(f"refusing to execute a non-absolute shell path: {args!r}")
     if isolated:
@@ -272,38 +289,103 @@ def run():
             raise RuntimeError(f"network namespace helper is missing: {LIB}/enter")
         os.environ["TERMINAL9_MODE_SOCK"] = reply["mode"]
         log(f"exec isolated pane shell pane={pane} argv={args!r}")
-        os.execv(f"{LIB}/enter", ["terminal9-network-enter", pane, *args])
+        import shlex
+        os.execv("/bin/sh", ["sh", "-c",
+            shlex.join([f"{LIB}/enter", pane, *args]) +
+            " 2>>/tmp/t9launch.err || { "
+            f"echo \"enter failed pane={pane} rc=$?\" >>/tmp/t9launch.err; "
+            f"ls -la /run/terminal9-network/{pane} >>/tmp/t9launch.err 2>&1; "
+            "ls -la /run/terminal9-network/ >>/tmp/t9launch.err 2>&1; "
+            "pgrep -af 'terminal9-network/broker' >>/tmp/t9launch.err 2>&1; "
+            "exit 1; }"])
     os.environ["TERMINAL9_MODE_SOCK"] = reply["mode"]
     log(f"exec pane shell pane={pane} argv={args!r}")
     os.execv(args[0], args)
 
 
-def sandbox_command(mode, ui):
+def read_sandbox_conf(workspace):
+    # Key=value state file inside the workspace (visible inside the sandbox
+    # at /work/sandbox.conf). Written by the GUI and pane-command; unknown
+    # keys are preserved so new options can be added without migration.
+    conf = {}
+    if not workspace:
+        return conf
+    try:
+        with open(os.path.join(workspace, "sandbox.conf"), encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, _, value = line.partition("=")
+                    conf[key.strip()] = value.strip()
+    except OSError:
+        pass
+    return conf
+
+
+def sandbox_command(mode, ui, workspace=None):
     # No host home, runtime directory, session bus, agents, display or rc files.
     # Mount only this pane's two control endpoints. Never invoke a host shell.
     args = ["/usr/bin/bwrap", "--unshare-user", "--disable-userns", "--unshare-pid",
             "--unshare-uts", "--unshare-ipc", "--unshare-cgroup-try", "--die-with-parent",
             "--new-session", "--cap-drop", "ALL", "--clearenv", "--ro-bind", "/usr", "/usr",
-            "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
-            "--size", "67108864", "--tmpfs", "/work",
-            "--dir", "/etc", "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
+            "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp"]
+    have_ws = bool(workspace and os.path.isdir(workspace))
+    if have_ws:
+        # The workspace is a real host directory bound at /work, so files,
+        # builds and 9install output persist for the pane's lifetime — and
+        # across 9save/9open when the directory is kept. Its share/, usr-local/,
+        # opt/ and srv/ subdirectories are bound at the matching sandbox paths
+        # so installs have somewhere to land.
+        for sub in ("share", "usr-local", "opt", "srv"):
+            os.makedirs(os.path.join(workspace, sub), exist_ok=True)
+        args += ["--bind", workspace, "/work",
+                 "--bind", os.path.join(workspace, "share"), "/work/share",
+                 "--bind", os.path.join(workspace, "usr-local"), "/usr/local",
+                 "--bind", os.path.join(workspace, "opt"), "/opt",
+                 "--bind", os.path.join(workspace, "srv"), "/srv"]
+    else:
+        args += ["--size", "67108864", "--tmpfs", "/work",
+                 # Writable system prefixes so installers (make install,
+                 # ./configure, pip --prefix, etc.) have real paths to land in.
+                 # tmpfs — discarded when the sandbox exits.
+                 "--tmpfs", "/usr/local", "--tmpfs", "/opt", "--tmpfs", "/srv"]
+    args += ["--tmpfs", "/etc", "--tmpfs", "/var",
+            "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
             "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--dir", "/run",
             "--ro-bind", mode, "/run/net", "--ro-bind", ui, "/run/ui"]
     for link in ("bin", "sbin", "lib", "lib64"):
         if os.path.exists("/"+link):
             args.extend(["--ro-bind", "/"+link, "/"+link])
+    has_share = have_ws
     args.extend(["--dir", "/commands"])
-    for name in ("9private", "9clear", "9sandbox-net"):
+    for name in ("9private", "9clear", "9sandbox-net", "9save", "9open", "9delete"):
         # The packaged helpers may live under /usr/bin instead of LIB. /usr is
         # already read-only inside the sandbox, so a missing optional bind must
         # not prevent the shell from starting.
         args.extend(["--ro-bind-try", LIB+"/pane-command", "/commands/"+name])
+    args.extend(["--ro-bind-try", LIB+"/9install", "/commands/9install"])
+    args.extend(["--ro-bind-try", LIB+"/terminal9-block", "/commands/terminal9"])
+    share_host = os.path.join(workspace, "share") if have_ws else ""
     args.extend(["--setenv", "HOME", "/work", "--setenv", "PATH", "/commands:/bin:/usr/bin",
                  "--setenv", "TERM", "xterm-256color", "--setenv", "HISTFILE", "/dev/null",
+                 "--setenv", "TERMINAL9_SANDBOX", "1",
+                 "--setenv", "TERMINAL9_SANDBOX_CONF", "/work/sandbox.conf",
+                 "--setenv", "TERMINAL9_SHARE", "/work/share" if has_share else "",
+                 "--setenv", "TERMINAL9_SHARE_HOST", share_host,
+                 "--setenv", "TERMINAL9_WORKSPACE_HOST", workspace or "",
                  "--setenv", "PS1", "sandbox:\\w\\$ ", "--setenv", "TERMINAL9_PANE_SOCKET", "/run/ui",
                  "--remount-ro", "/", "--chdir", "/work", "--",
-                 "/usr/bin/script", "-qefc", "exec /bin/bash --noprofile --norc -i", "/dev/null"])
+                 "/usr/bin/script", "-qefc", sandbox_banner(has_share) + "exec /bin/bash --noprofile --norc -i",
+                 "/dev/null"])
     return args
+
+
+def sandbox_banner(has_share):
+    # Printed once at shell start so the host-side drop folder can be copied.
+    if not has_share:
+        return ""
+    return ("echo; echo 'Sandbox share folder (host): '\"$TERMINAL9_SHARE_HOST\"; "
+            "echo 'Inside this sandbox it is mounted at: /work/share'; echo; ")
 
 
 if __name__ == "__main__":

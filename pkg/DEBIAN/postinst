@@ -7,6 +7,24 @@ case "$1" in
     systemctl daemon-reload 2>/dev/null || true
     systemctl enable terminal9-network.socket 2>/dev/null || true
     systemctl restart terminal9-network.socket 2>/dev/null || true
+    # Seed the bundled example sandbox for each regular user; never
+    # overwrite a workspace the user already has.
+    ex=/usr/share/terminal9/sandboxes/example
+    if [ -d "$ex" ]; then
+      ( getent passwd | while IFS=: read -r name _ uid gid _ home _; do
+        case "$uid" in ''|*[!0-9]*) continue;; esac
+        [ "$uid" -ge 1000 ] || continue
+        case "$home" in /home/*|/root) ;; *) continue;; esac
+        [ -d "$home" ] || continue
+        dst="$home/.local/share/terminal9/sandboxes/example"
+        if [ ! -e "$dst" ]; then
+          mkdir -p "$home/.local/share/terminal9/sandboxes"
+          cp -R "$ex" "$dst"
+          chown -R "$uid:$gid" "$dst"
+          chmod 700 "$dst"
+        fi
+      done ) || true
+    fi
     ;;
 esac
 exit 0

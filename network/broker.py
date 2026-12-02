@@ -27,8 +27,22 @@ BASE = Path("/run/terminal9-network")
 
 
 def log(message):
-    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} terminal9-broker[{os.getpid()}]: {message}",
-          file=sys.stderr, flush=True)
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} terminal9-broker[{os.getpid()}]: {message}"
+    print(line, file=sys.stderr, flush=True)
+    # StandardError=journal is configured, but socket-activated brokers have
+    # been observed with stderr not reaching journald; send the record
+    # directly as well so failures are always visible via journalctl.
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as journal:
+            journal.connect("/dev/log")
+            journal.send(line.encode())
+    except OSError:
+        pass
+    try:
+        with open(BASE / "broker.log", "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError:
+        pass
 
 
 def credentials(s):
@@ -348,7 +362,7 @@ def run():
         with tempfile.TemporaryDirectory(prefix="pane-", dir=BASE) as tmp:
             p = Path(tmp)
             os.chmod(tmp, 0o711)
-            mode_path = BASE / f"mode-{os.stat('/proc/self/ns/net').st_ino}"
+            mode_path = BASE / f"mode-{p.name}"
             with listener(p/"join", uid) as join, listener(p/"approve", 0) as admin, listener(mode_path, uid) as mode:
                 control.send(json.dumps({"pane": p.name, "mode": str(mode_path),
                                          "sandbox": sandbox, "netns": netns_mode}).encode())

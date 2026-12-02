@@ -1,5 +1,50 @@
 # Changelog
 
+## 2.5
+
+### Added
+
+- **Sandbox save/open.** Every sandbox is backed by a workspace directory
+  under `~/.local/share/terminal9/sandboxes/` that bind-mounts `/work`,
+  `/work/share`, `/usr/local`, `/opt`, and `/srv`, so files and installs
+  persist on the host. `9save` names and keeps the current workspace;
+  `9open` shows a picker of saved sandboxes and swaps the pane into one.
+  `sandbox.conf` inside each workspace records name, creation time, and
+  pane state (`net`, `private`) so reopened sandboxes restore their
+  configuration. Unsaved workspaces are still deleted when the pane
+  closes.
+- `9delete` inside a sandbox pane permanently deletes a saved sandbox
+  chosen from a picker (the live workspace is never listed).
+- The package ships a bundled **example** saved sandbox — seeded into
+  each user's sandboxes folder on install — containing a small `sysmon`
+  system monitor at `/work/sysmon`.
+- Sandbox panes get writable install prefixes backed by the workspace —
+  `/usr/local`, `/opt`, `/srv` — plus disposable `/etc`/`/var` tmpfs, so
+  source installers and `make install`-style commands have real paths.
+- `9install file.deb` inside a sandbox extracts a package payload into
+  `/work` without needing root (`dpkg -i` cannot run sandboxed) and lists
+  the executables it contains.
+- GUI lifecycle logging to `~/.local/state/terminal9/gui.log` for pane
+  actions, mode swaps, spawns, and close decisions.
+- Broker lifecycle logging to `/run/terminal9-network/broker.log` and the
+  journal for pane/broker debugging.
+
+### Fixed
+
+- A pane spawn could kill its lease write end when a previous pane's term
+  was destroyed: VTE closes the passed `fd_array` entries after spawning,
+  freeing the fd number for reuse by a later pane's `pipe2()`, after which
+  the older pane's destroy handler closed the new pane's lease — the
+  broker exited before `enter` could join and the window died. The lease
+  read end is now handed to VTE as a disposable duplicate.
+- Broker mode-control socket names are now pane-unique instead of keyed by
+  network-namespace inode, removing a collision when an inode is reused
+  across pane swaps.
+- `enter` retries the broker `join` connect briefly on ENOENT/ECONNREFUSED
+  instead of failing instantly on startup races.
+- Running `terminal9` inside a sandbox now prints a clear explanation
+  instead of GTK's raw "cannot open display" warning.
+
 ## 2.4
 
 ### Added — network isolation and approval
@@ -19,7 +64,9 @@
     private PID/mount/user namespaces, empty `/work` home, no host home,
     display, session bus, or SSH agent. Network starts off, including
     loopback; `9sandbox-net on` requests access through a host-side sudo
-    dialog the sandbox cannot approve itself.
+    dialog the sandbox cannot approve itself. Each sandbox gets a private
+    host share directory (shown in the pane header) bind-mounted at
+    `/work/share` for moving files in and out.
 - **Pane-scoped grants.** An approval covers one exact destination in one pane
   — not a hostname, not other panes. Closing the pane revokes its permissions
   even if a background process survives.

@@ -37,6 +37,9 @@ Commands
   9private on|off|status   Turn private output on/off or check this pane
   9clear             Clear the visible screen and scrollback in this pane
   9sandbox           Replace this pane's shell with an offline sandbox
+  9save              Name and keep this sandbox's workspace for later
+  9open              Reopen a saved sandbox in this pane
+  9delete            Permanently delete a saved sandbox
   9netns             Move this pane into its own network namespace (pasta);
                      127.0.0.1 becomes pane-local, destinations need approval
   9netns off         Return this pane to the host network (regular pane);

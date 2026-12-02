@@ -84,10 +84,20 @@ application logs or screenshots, and is not a secure memory wipe.
 
 Run `9sandbox` and confirm to replace this pane, not the entire window.
 The old shell and its screen are closed; existing detached processes are not
-retroactively sandboxed. The new shell has an empty temporary `/work` home,
-private process and mount namespaces, no host home, display, session bus or
-SSH agent, and no inherited desktop environment. `/work` and `/tmp` are
-discarded when the sandbox ends. Run `exit` to close the pane.
+retroactively sandboxed. The new shell has a workspace-backed `/work` home, private process and
+mount namespaces, no host home, display, session bus or SSH agent, and no
+inherited desktop environment. `/work`, `/work/share`, `/usr/local`,
+`/opt`, and `/srv` are bind-mounted from a per-sandbox workspace
+directory under `~/.local/share/terminal9/sandboxes/` (shown in the pane
+header and printed inside the sandbox at startup), so writes persist on
+the host; `/etc` and `/var` are writable tmpfs mounts with the host's
+`resolv.conf` and CA certificates still bound read-only, and `/tmp` is
+private tmpfs — all discarded when the sandbox ends. `9save` keeps the
+workspace under a chosen name and `9open` reopens it later; an unsaved
+workspace is deleted when the pane or window closes. Package-manager
+installs that need real root (`dpkg`, `apt`) cannot run inside the
+sandbox; `9install file.deb` extracts a package's files into `/work`
+instead so binaries can be run from there. Run `exit` to close the pane.
 
 Networking starts **off**, including loopback. `9sandbox-net on` requests
 fresh authentication in a host-side dialog; a sandbox program cannot approve

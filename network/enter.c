@@ -2,6 +2,7 @@
  * installed root broker, enter it, drop capabilities, then exec as the same UID. */
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <sched.h>
@@ -11,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static int fail(const char *what) {
@@ -33,10 +35,17 @@ int main(int argc, char **argv) {
     // The broker services join only once; a second enter must fail, not hang.
     struct timeval tv = {10, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    if (connect(s, (void *)&a, sizeof a)) {
-        perror("terminal9-network-enter: connect");
-        close(s);
-        return 1;
+    // The pane directory appears just before the broker's reply, but under
+    // load it can lag a few milliseconds; retry briefly on ENOENT rather
+    // than killing the pane on a startup race.
+    for (int attempt = 0; connect(s, (void *)&a, sizeof a); attempt++) {
+        if ((errno != ENOENT && errno != ECONNREFUSED) || attempt >= 30) {
+            perror("terminal9-network-enter: connect");
+            close(s);
+            return 1;
+        }
+        struct timespec pause = {0, 100000000};
+        nanosleep(&pause, NULL);
     }
     struct ucred peer;
     socklen_t n = sizeof peer;

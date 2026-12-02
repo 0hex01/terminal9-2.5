@@ -17,7 +17,7 @@ shell/blesh/ble.sh: $(BLSH_ARCHIVE) $(BLSH_PATCH)
 	touch $@
 
 install: terminal9
-	for name in 9private 9clear 9sandbox 9netns 9sandbox-net; do install -Dm755 network/pane-command "$(DESTDIR)$(PREFIX)/bin/$$name"; done
+	for name in 9private 9clear 9sandbox 9netns 9sandbox-net 9save 9open 9delete; do install -Dm755 network/pane-command "$(DESTDIR)$(PREFIX)/bin/$$name"; done
 	install -Dm755 shell/9paste "$(DESTDIR)$(PREFIX)/bin/9paste"
 	install -Dm755 shell/9help "$(DESTDIR)$(PREFIX)/bin/9help"
 	install -Dm755 shell/9signed-on "$(DESTDIR)$(PREFIX)/bin/9signed-on"
@@ -29,11 +29,17 @@ install: terminal9
 	install -Dm755 network/history-helper "$(DESTDIR)/usr/libexec/terminal9-network/history-helper"
 	cd "$(DESTDIR)/usr/libexec/terminal9-network" && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256
 	cp -R shell/blesh "$(DESTDIR)$(PREFIX)/share/terminal9/"
+	mkdir -p examples/sandbox/share examples/sandbox/opt examples/sandbox/srv examples/sandbox/usr-local
+	install -d "$(DESTDIR)$(PREFIX)/share/terminal9/sandboxes"
+	rm -rf "$(DESTDIR)$(PREFIX)/share/terminal9/sandboxes/example"
+	cp -R examples/sandbox "$(DESTDIR)$(PREFIX)/share/terminal9/sandboxes/example"
 
 package: network/enter
 	$(MAKE) install DESTDIR="$(CURDIR)/pkg" PREFIX=/usr
 	install -Dm755 network/terminal9-networkctl "$(CURDIR)/pkg/usr/local/bin/terminal9-networkctl"
 	install -Dm755 network/pane-command "$(CURDIR)/pkg/usr/libexec/terminal9-network/pane-command"
+	install -Dm755 network/9install "$(CURDIR)/pkg/usr/libexec/terminal9-network/9install"
+	install -Dm755 network/terminal9-block "$(CURDIR)/pkg/usr/libexec/terminal9-network/terminal9-block"
 	for name in broker launch approve askpass; do install -Dm755 network/$$name.py "$(CURDIR)/pkg/usr/libexec/terminal9-network/$$name"; done
 	install -Dm644 network/policy.py "$(CURDIR)/pkg/usr/libexec/terminal9-network/policy.py"
 	install -Dm755 network/enter "$(CURDIR)/pkg/usr/libexec/terminal9-network/enter"
@@ -64,7 +70,7 @@ network/enter: network/enter.c
 install-network: network/enter
 	install -Dm755 -o root -g root network/terminal9-networkctl /usr/local/bin/terminal9-networkctl
 	install -d -o root -g root -m755 /usr/libexec/terminal9-network
-	install -m755 -o root -g root network/history-helper network/pane-command /usr/libexec/terminal9-network/
+	install -m755 -o root -g root network/history-helper network/pane-command network/9install network/terminal9-block /usr/libexec/terminal9-network/
 	for name in broker launch approve askpass; do install -o root -g root -m755 network/$$name.py /usr/libexec/terminal9-network/$$name; done
 	install -o root -g root -m644 network/policy.py /usr/libexec/terminal9-network/
 	cd /usr/libexec/terminal9-network && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256
