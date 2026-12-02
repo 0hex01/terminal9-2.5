@@ -9,8 +9,45 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 LIB = "/usr/libexec/terminal9-network"
+
+
+def log(message):
+    # Routine launch progress goes only to the log file: stderr is the pane's
+    # pty, so writing here would print startup noise into the terminal. Errors
+    # still reach the user through the exception handler in __main__.
+    line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} terminal9-launch[{os.getpid()}]: {message}\n"
+    if os.environ.get("TERMINAL9_LAUNCH_DEBUG"):
+        try:
+            sys.stderr.write(line)
+            sys.stderr.flush()
+        except Exception:
+            pass
+    try:
+        base = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        path = os.path.join(base, "terminal9", "network.log")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > 1024 * 1024:
+            with open(path, "rb") as handle:
+                handle.seek(-512 * 1024, os.SEEK_END)
+                tail = handle.read()
+            with open(path, "wb") as handle:
+                handle.write(tail)
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(line)
+    except Exception:
+        pass
+
+
+def wait_for_path(path, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path and os.path.exists(path):
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def monitor(sock, pane):
@@ -18,16 +55,31 @@ def monitor(sock, pane):
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gdk", "3.0")
     from gi.repository import Gdk, GLib, Gtk
+    # This process shares the pane shell's foreground process group, so tty
+    # signals (Ctrl+C, Esc-as-INTR during the sudo prompt, Ctrl+\) would kill
+    # it. Its death closes the broker control socket and the broker responds
+    # by killing the whole pane cgroup — so ignore catchable signals and let
+    # the lease/socket watches below decide when to exit.
+    for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
     pending = []
     active = None
     auth = None
     sock.setblocking(False)
 
     def deny(token):
+        # Closing the dialog is a deny. Use a blocking send with a timeout:
+        # the socket is non-blocking for receive(), and a transient full
+        # buffer must not kill the monitor (which would teardown the pane).
+        # If the send still fails the broker expires the request after 45s
+        # and drops the held packets anyway, so the deny still happens.
         try:
+            sock.settimeout(2)
             sock.send(token.encode("ascii"))
         except OSError:
-            Gtk.main_quit()
+            pass
+        finally:
+            sock.setblocking(False)
 
     def show():
         nonlocal active
@@ -73,7 +125,7 @@ def monitor(sock, pane):
                 auth.stdin.write(b"approve\n")
                 auth.stdin.close()
             except (OSError, ValueError, subprocess.TimeoutExpired) as e:
-                print(f"Terminal9 network: {e}", file=sys.stderr)
+                log(f"approval error for {pane}: {e}")
                 deny(token)
                 show()
                 return
@@ -132,22 +184,61 @@ def monitor(sock, pane):
                 pass
 
 
+def proc_starttime():
+    """Field 22 of /proc/self/stat; the broker compares it against the PID it
+    sees so a recycled PID cannot be filtered by mistake."""
+    try:
+        with open("/proc/self/stat", "rb") as handle:
+            data = handle.read()
+        return int(data.rsplit(b")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
 def run():
-    os.fstat(3)  # read end of the GUI-owned lease
+    try:
+        os.fstat(3)  # read end of the GUI-owned lease
+    except OSError as e:
+        raise RuntimeError(f"pane lease fd 3 is missing ({e}); the terminal did not start the network launcher correctly") from e
+    flag = sys.argv[1:2]
+    sandbox = flag == ["--sandbox"]
+    netns = flag == ["--netns"]
+    isolated = sandbox or netns
+    log(f"starting pane launch mode={'sandbox' if sandbox else 'netns' if netns else 'cgroup'} args={sys.argv[1:]!r}")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     sock.settimeout(10)
-    sock.connect("/run/terminal9-network/control")
+    try:
+        sock.connect("/run/terminal9-network/control")
+    except OSError as e:
+        raise RuntimeError(
+            "cannot reach the Terminal9 network broker at /run/terminal9-network/control: "
+            f"{e}. Install or repair it with 'sudo make install-network' and enable "
+            "terminal9-network.socket") from e
     _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
     if uid != 0:
         raise RuntimeError("untrusted network service")
-    sandbox = sys.argv[1:2] == ["--sandbox"]
-    sock.sendmsg([b"S" if sandbox else b"L"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [3]))])
-    reply = json.loads(sock.recv(512))
-    pane = reply["pane"]
+    if sandbox:
+        payload = b"S"
+    elif netns:
+        payload = b"I"
+    else:
+        start = proc_starttime()
+        if start is None:
+            raise RuntimeError("cannot determine the pane process identity for cgroup placement")
+        payload = b"L" + struct.pack("<Q", start)
+    sock.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [3]))])
+    raw = sock.recv(512)
+    if not raw:
+        raise RuntimeError("network broker closed before returning a pane")
+    reply = json.loads(raw)
+    pane = reply.get("pane") if isinstance(reply, dict) else None
+    if not isinstance(pane, str) or not re.fullmatch(r"pane-[a-z0-9_]{8}", pane):
+        raise RuntimeError(f"network broker returned an invalid pane reply: {reply!r}")
     if sandbox and reply.get("sandbox") is not True:
-        raise RuntimeError("sandbox is not supported by the installed broker")
-    if not re.fullmatch(r"pane-[a-z0-9_]{8}", pane):
-        raise RuntimeError("invalid pane identifier")
+        raise RuntimeError("sandbox is not supported by the installed broker; reinstall the Terminal9 network helpers")
+    if netns and reply.get("netns") is not True:
+        raise RuntimeError("network namespaces are not supported by the installed broker; reinstall the Terminal9 network helpers")
+    log(f"broker accepted pane={pane} mode={'sandbox' if sandbox else 'netns' if netns else 'cgroup'}")
     if not os.fork():
         try:
             monitor(sock, pane)
@@ -155,14 +246,36 @@ def run():
             os._exit(0)
     sock.close()
     os.close(3)
-    print(f"Terminal9 network approval: {pane}", file=sys.stderr)
-    args = sys.argv[1:]
+    log(f"approval monitor started pane={pane}")
+    args = sys.argv[2:] if isolated else sys.argv[1:]
     if sandbox:
-        mode = reply["mode"]
-        if not re.fullmatch(r"/run/terminal9-network/mode-[0-9]+", mode):
-            raise RuntimeError("invalid sandbox control path")
-        args = sandbox_command(mode, os.environ["TERMINAL9_PANE_SOCKET"])
-    os.execv(f"{LIB}/enter", ["terminal9-network-enter", pane, *args])
+        mode = reply.get("mode")
+        if not isinstance(mode, str) or not re.fullmatch(r"/run/terminal9-network/mode-[0-9]+", mode):
+            raise RuntimeError(f"network broker returned an invalid sandbox control path: {mode!r}")
+        ui = os.environ.get("TERMINAL9_PANE_SOCKET")
+        if not ui:
+            raise RuntimeError("sandbox pane is missing TERMINAL9_PANE_SOCKET")
+        if not wait_for_path(ui, 10.0):
+            raise RuntimeError(f"sandbox pane control socket did not appear: {ui}")
+        if not os.path.exists(mode):
+            raise RuntimeError(f"sandbox network control path is missing: {mode}")
+        missing = [path for path in ("/usr/bin/bwrap", "/usr/bin/script", "/bin/bash", f"{LIB}/enter")
+                   if not os.path.exists(path)]
+        if missing:
+            raise RuntimeError("sandbox prerequisites are missing: " + ", ".join(missing))
+        args = sandbox_command(mode, ui)
+        log(f"sandbox command prepared pane={pane} mode={mode} ui={ui}")
+    elif not args or not args[0].startswith("/"):
+        raise RuntimeError(f"refusing to execute a non-absolute shell path: {args!r}")
+    if isolated:
+        if not os.path.exists(f"{LIB}/enter"):
+            raise RuntimeError(f"network namespace helper is missing: {LIB}/enter")
+        os.environ["TERMINAL9_MODE_SOCK"] = reply["mode"]
+        log(f"exec isolated pane shell pane={pane} argv={args!r}")
+        os.execv(f"{LIB}/enter", ["terminal9-network-enter", pane, *args])
+    os.environ["TERMINAL9_MODE_SOCK"] = reply["mode"]
+    log(f"exec pane shell pane={pane} argv={args!r}")
+    os.execv(args[0], args)
 
 
 def sandbox_command(mode, ui):
@@ -173,15 +286,18 @@ def sandbox_command(mode, ui):
             "--new-session", "--cap-drop", "ALL", "--clearenv", "--ro-bind", "/usr", "/usr",
             "--proc", "/proc", "--dev", "/dev", "--size", "67108864", "--tmpfs", "/tmp",
             "--size", "67108864", "--tmpfs", "/work",
-            "--dir", "/etc", "--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
-            "--ro-bind", "/etc/ssl/certs", "/etc/ssl/certs", "--dir", "/run",
+            "--dir", "/etc", "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
+            "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--dir", "/run",
             "--ro-bind", mode, "/run/net", "--ro-bind", ui, "/run/ui"]
     for link in ("bin", "sbin", "lib", "lib64"):
         if os.path.exists("/"+link):
             args.extend(["--ro-bind", "/"+link, "/"+link])
     args.extend(["--dir", "/commands"])
     for name in ("9private", "9clear", "9sandbox-net"):
-        args.extend(["--ro-bind", LIB+"/pane-command", "/commands/"+name])
+        # The packaged helpers may live under /usr/bin instead of LIB. /usr is
+        # already read-only inside the sandbox, so a missing optional bind must
+        # not prevent the shell from starting.
+        args.extend(["--ro-bind-try", LIB+"/pane-command", "/commands/"+name])
     args.extend(["--setenv", "HOME", "/work", "--setenv", "PATH", "/commands:/bin:/usr/bin",
                  "--setenv", "TERM", "xterm-256color", "--setenv", "HISTFILE", "/dev/null",
                  "--setenv", "PS1", "sandbox:\\w\\$ ", "--setenv", "TERMINAL9_PANE_SOCKET", "/run/ui",
@@ -194,6 +310,7 @@ if __name__ == "__main__":
     try:
         run()
     except Exception as e:
+        log(f"protected pane unavailable: {e}")
         print(f"Terminal9: protected pane unavailable ({e}). No shell was started.", file=sys.stderr)
         if sys.stdin.isatty():
             input("Install or repair the Terminal9 network broker. Press Enter to close.")

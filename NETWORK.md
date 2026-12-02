@@ -1,7 +1,20 @@
 # Network approval for Terminal9 panes
 
-Terminal9 starts each shell in a separate Linux network namespace. Child and
-background processes inherit it. For a new outbound destination, Terminal9
+Terminal9 offers three pane network modes:
+
+- **Regular panes** stay on the host network, so `127.0.0.1` is the real host
+  loopback and host-local services keep working. Each pane's processes are
+  placed in a dedicated cgroup v2 and an nftables `socket cgroupv2` match
+  scopes the approve/deny gate to that pane only. Loopback traffic and
+  replies to tracked flows are exempt; inbound connections to pane listeners
+  are dropped.
+- **`9netns` (or Terminal menu → "Move to Network Namespace")** replaces the
+  pane's shell with one inside its own Linux network namespace via pasta.
+  `127.0.0.1` is then the pane's own loopback, not the host's.
+- **`9sandbox` (or "Replace with Sandbox")** adds a bubblewrap filesystem
+  sandbox on top of the namespace, offline by default.
+
+For a new outbound destination, Terminal9
 shows the protocol, numeric IP, port (for TCP/UDP), and pane ID. Decline or
 press **Esc** to block it. **Approve…** opens a masked sudo password dialog;
 **Esc there also cancels**, even after you've started typing. This applies to
@@ -14,11 +27,36 @@ that exact destination in that pane, not a whole hostname or the other panes.
 Closing the pane revokes its permissions, even if a background process survives.
 The pane ID displayed at shell startup matches the approval prompt.
 
-## Install manually (Debian 13, systemd)
+## Install
 
-**The project does not activate the broker automatically.** Until the broker
-and its entry helper are installed, this build refuses to start an unprotected
-shell. Other applications and existing Terminal9 processes are not changed.
+**Debian/Ubuntu `.deb` (recommended).** The package is self-contained: it ships
+the broker, launchers, helpers, systemd units, and shell commands, declares its
+dependencies, and its maintainer scripts grant the required file capability and
+enable the broker socket. Installing is a single step:
+
+```sh
+sudo apt install ./terminal9_2.4_amd64.deb
+# or: sudo dpkg -i terminal9_2.4_amd64.deb
+```
+
+`apt`/`dpkg` pulls in `python3`, `python3-gi`, `python3-netfilterqueue`,
+`nftables`, `iproute2`, `passt`, `bubblewrap`, `sudo`, `libcap2-bin` and
+`systemd` automatically. The `postinst` script runs `setcap`, reloads systemd,
+and enables `terminal9-network.socket`. Verify with:
+
+```sh
+systemctl status terminal9-network.socket
+/usr/sbin/getcap /usr/libexec/terminal9-network/enter
+```
+
+`getcap` should report `cap_sys_admin,cap_setcap=ep` on the **installed,
+root-owned** `enter` executable only. Removing the package disables and stops
+the socket via `postrm`.
+
+**Source build (advanced).** The project does not activate the broker
+automatically from a source checkout. Until the broker and its entry helper are
+installed, this build refuses to start an unprotected shell. Other applications
+and existing Terminal9 processes are not changed.
 
 Install dependencies, then build as your regular user in the project directory:
 
@@ -41,7 +79,7 @@ systemctl status terminal9-network.socket
 ./terminal9
 ```
 
-`getcap` should report `cap_sys_admin=ep` on the **installed, root-owned**
+`getcap` should report `cap_sys_admin,cap_setpcap=ep` on the **installed, root-owned**
 `enter` executable only. This small launcher obtains a namespace descriptor
 from the root broker, enters that namespace, drops its capabilities, closes
 inherited descriptors, then executes the shell as the caller. Do not grant
@@ -62,7 +100,10 @@ uninstalling the helpers and units.
 ## Boundaries and troubleshooting
 
 - The policy covers **direct outbound IP traffic**, including loopback and
-  direct DNS packets. It does not mediate Unix-domain sockets, requests made by
+  direct DNS packets in namespace modes. In regular (cgroup) panes loopback
+  is exempt by design so host-local services remain reachable without
+  approval — treat anything listening on host `127.0.0.1` as reachable from
+  every pane. It does not mediate Unix-domain sockets, requests made by
   unrelated host services on a program's behalf, or processes already running
   elsewhere. A root administrator is trusted; this is not a general-purpose
   security sandbox.
@@ -70,23 +111,32 @@ uninstalling the helpers and units.
   fragments and extension headers are dropped rather than passed unfiltered.
   Kernel neighbor discovery for the private virtual link and replies to
   tracked flows are not new destination approvals. Inbound port forwarding
-  is disabled. `localhost` is pane-local, not the host's loopback interface.
+  is disabled in namespace modes; in regular panes inbound packets to pane
+  listeners are dropped by the pane's input chain. The nftables
+  `socket cgroupv2` match only covers socket-backed packets; exotic
+  non-socket traffic from a regular pane is not filtered.
 - Unanswered requests expire after 45 seconds. Declined destinations are
   suppressed for five seconds to avoid repeated retry prompts. Some clients
   may time out sooner and need to retry.
 - The bridge requires `/dev/net/tun`, a usable host route, and Linux network
-  namespace, nftables and NFQUEUE support. A DNS configuration that points to
-  a host loopback-only stub may need a reachable resolver. Broker failures do
-  not fall back to the host network. Check `journalctl -u 'terminal9-network@*'`
-  for startup errors.
+  namespace, nftables, NFQUEUE and cgroup v2 support; namespace modes also
+  need pasta. A DNS configuration that points to
+  a host loopback-only stub may need a reachable resolver in namespace modes.
+  Broker failures do
+  not fall back to an unfiltered network. Check `journalctl -u 'terminal9-network@*'`
+  for startup errors. If a regular pane's broker dies, its cgroup is killed
+  fail-closed; the pane's shell exits rather than running unfiltered. On a
+  clean pane exit the cgroup kill is skipped so unrelated programs launched
+  from the pane are not terminated.
 - A new pane waits for its default routes. Run `ip -4 route get 208.80.153.224`
   to check the IPv4 route without sending packets. A router that also serves
   DNS is reached at its real address, not redirected to host loopback. Since
   pasta is a userspace transport bridge, a traceroute from a pane is not a
   reliable map of the physical hops from the host.
-- Firewall rules are created **inside each pane's private network namespace**.
-  The broker does not replace the host firewall. The `.deb` already in the
-  checkout is not an installer for this new broker.
+- Namespace-mode firewall rules are created **inside each pane's private
+  network namespace**; regular-pane rules live in per-pane nftables tables
+  (`t9cg_*`) matched by cgroup. The broker does not replace the host
+  firewall.
 
 ## Tests without host installation
 

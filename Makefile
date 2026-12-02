@@ -17,7 +17,7 @@ shell/blesh/ble.sh: $(BLSH_ARCHIVE) $(BLSH_PATCH)
 	touch $@
 
 install: terminal9
-	for name in 9private 9clear 9sandbox 9sandbox-net; do install -Dm755 network/pane-command "$(DESTDIR)$(PREFIX)/bin/$$name"; done
+	for name in 9private 9clear 9sandbox 9netns 9sandbox-net; do install -Dm755 network/pane-command "$(DESTDIR)$(PREFIX)/bin/$$name"; done
 	install -Dm755 shell/9paste "$(DESTDIR)$(PREFIX)/bin/9paste"
 	install -Dm755 shell/9help "$(DESTDIR)$(PREFIX)/bin/9help"
 	install -Dm755 shell/9signed-on "$(DESTDIR)$(PREFIX)/bin/9signed-on"
@@ -30,8 +30,15 @@ install: terminal9
 	cd "$(DESTDIR)/usr/libexec/terminal9-network" && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256
 	cp -R shell/blesh "$(DESTDIR)$(PREFIX)/share/terminal9/"
 
-package:
+package: network/enter
 	$(MAKE) install DESTDIR="$(CURDIR)/pkg" PREFIX=/usr
+	install -Dm755 network/terminal9-networkctl "$(CURDIR)/pkg/usr/local/bin/terminal9-networkctl"
+	install -Dm755 network/pane-command "$(CURDIR)/pkg/usr/libexec/terminal9-network/pane-command"
+	for name in broker launch approve askpass; do install -Dm755 network/$$name.py "$(CURDIR)/pkg/usr/libexec/terminal9-network/$$name"; done
+	install -Dm644 network/policy.py "$(CURDIR)/pkg/usr/libexec/terminal9-network/policy.py"
+	install -Dm755 network/enter "$(CURDIR)/pkg/usr/libexec/terminal9-network/enter"
+	install -d "$(CURDIR)/pkg/etc/systemd/system"
+	install -m644 network/terminal9-network.socket network/terminal9-network@.service "$(CURDIR)/pkg/etc/systemd/system/"
 	dpkg-deb --root-owner-group --build pkg .
 
 tests/selection: tests/selection.cpp terminal9.cpp history_crypto.hpp history_store.hpp
@@ -62,5 +69,5 @@ install-network: network/enter
 	install -o root -g root -m644 network/policy.py /usr/libexec/terminal9-network/
 	cd /usr/libexec/terminal9-network && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256
 	install -o root -g root -m755 network/enter /usr/libexec/terminal9-network/enter
-	/usr/sbin/setcap cap_sys_admin=ep /usr/libexec/terminal9-network/enter
+	/usr/sbin/setcap cap_sys_admin,cap_setpcap=ep /usr/libexec/terminal9-network/enter
 	install -o root -g root -m644 network/terminal9-network.socket network/terminal9-network@.service /etc/systemd/system/

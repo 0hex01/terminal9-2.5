@@ -8,7 +8,8 @@ import sys
 if len(sys.argv) != 2 or sys.argv[1] not in ("disable", "enable", "status"):
     sys.exit("Usage: terminal9-networkctl {disable|enable|status}")
 action = sys.argv[1]
-path = f"/run/terminal9-network/mode-{os.stat('/proc/self/ns/net').st_ino}"
+path = os.environ.get("TERMINAL9_MODE_SOCK") or \
+    f"/run/terminal9-network/mode-{os.stat('/proc/self/ns/net').st_ino}"
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
     try:
         s.settimeout(5)
@@ -19,7 +20,12 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
         sys.exit("Untrusted Terminal9 broker.")
     if action != "status" and os.geteuid() != 0:
         s.close()
-        cmd = ["/usr/local/bin/terminal9-networkctl", action]
+        # sudo's env_reset strips TERMINAL9_MODE_SOCK; pass the resolved
+        # socket path through env(1) so the privileged re-exec still finds
+        # this pane's broker (the netns-inode fallback is wrong for cgroup
+        # panes, which share the host network namespace).
+        cmd = ["/usr/bin/env", f"TERMINAL9_MODE_SOCK={path}",
+               os.path.realpath(sys.argv[0]), action]
         env = dict(os.environ, SUDO_ASKPASS="/usr/libexec/terminal9-network/askpass")
         # The same privileged command with empty stdin is only an auth probe.
         if subprocess.run(["/usr/bin/sudo","-kn","--",*cmd],stdin=subprocess.DEVNULL,

@@ -48,6 +48,7 @@ class Gate:
         self.pending = {}
         self.cooldown = {}
         self.enabled = True
+        self.stats = {"queued": 0, "accepted": 0, "dropped": 0}
 
     def set_enabled(self, enabled):
         if self.enabled == enabled:
@@ -61,25 +62,31 @@ class Gate:
 
     def packet(self, packet):
         if not self.enabled:
+            self.stats["accepted"] += 1
             packet.accept()
             return
         dest = destination(packet.get_payload())
         if dest is None or dest in self.cooldown:
+            self.stats["dropped"] += 1
             packet.drop()
         elif dest in self.allowed:
+            self.stats["accepted"] += 1
             packet.accept()
         elif dest in self.pending:
             held = self.pending[dest][2]
             if len(held) >= 16:
+                self.stats["dropped"] += 1
                 packet.drop()
             else:
                 packet.retain()
                 held.append(packet)
         elif len(self.pending) >= 16 or len(self.allowed) >= 4096:
+            self.stats["dropped"] += 1
             packet.drop()
         else:
             token = secrets.token_hex(24)
             packet.retain()
+            self.stats["queued"] += 1
             self.pending[dest] = token, time.monotonic()+45, [packet]
             self.control.send(json.dumps([token, *dest]).encode())
 

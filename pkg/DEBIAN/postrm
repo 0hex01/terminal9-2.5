@@ -1,0 +1,8 @@
+#!/bin/sh
+case "$1" in
+  remove|purge)
+    systemctl disable --now terminal9-network.socket 2>/dev/null || true
+    systemctl daemon-reload 2>/dev/null || true
+    ;;
+esac
+exit 0

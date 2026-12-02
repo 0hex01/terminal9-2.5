@@ -44,6 +44,12 @@ static char   *g_bgimg = nullptr;   // path to background picture, or nullptr
 static char    g_self_id[32] = "";  // this window's pid, stamped on spawned shells
 static constexpr char EDITOR_ACTIVE[] = "vte.ext.terminal9.editor";
 
+static bool debug_logging_enabled()
+{
+    const char *value = g_getenv("TERMINAL9_DEBUG");
+    return value && *value && strcmp(value, "0") != 0;
+}
+
 static bool selection_debug_enabled()
 {
     const char *value = g_getenv("TERMINAL9_DEBUG_SELECTION");
@@ -729,8 +735,10 @@ static void apply_appearance_to(GtkWidget *leaf);
 static void on_child_exited(VteTerminal * /*term*/, gint status, gpointer leaf_wp)
 {
     GtkWidget *leaf = leaf_wp ? *(GtkWidget **)leaf_wp : nullptr;
-    g_print("terminal9: child-exited status=%d leaf=%p\n", status, (void*)leaf);
-    fflush(stdout);
+    if (debug_logging_enabled()) {
+        g_print("terminal9: child-exited status=%d leaf=%p\n", status, (void*)leaf);
+        fflush(stdout);
+    }
     if (leaf)
         close_leaf(leaf);
 }
@@ -762,14 +770,21 @@ static gchar *bash_startup_path()
     return nullptr;
 }
 
-static void on_shell_spawned(VteTerminal *, GPid, GError *error, gpointer)
+static void on_shell_spawned(VteTerminal *term, GPid, GError *error, gpointer)
 {
-    if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+    if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
         g_printerr("terminal9[%ld]: failed to start shell: %s\n",
                    static_cast<long>(getpid()), error->message);
+        g_autofree gchar *message = g_strdup_printf(
+            "Terminal9 could not start the protected shell: %s\r\n",
+            error->message ? error->message : "unknown error");
+        vte_terminal_feed(VTE_TERMINAL(term), message, -1);
+    }
 }
 
-static GtkWidget *spawn_term(bool sandbox, const char *endpoint)
+enum PaneMode { PANE_REGULAR, PANE_NETNS, PANE_SANDBOX };
+
+static GtkWidget *spawn_term(int mode, const char *endpoint)
 {
     GtkWidget *term = vte_terminal_new();
     VteTerminal *vte = VTE_TERMINAL(term);
@@ -803,27 +818,54 @@ static GtkWidget *spawn_term(bool sandbox, const char *endpoint)
     g_autofree gchar *shell_arg = g_strdup(shell);
     g_autofree gchar *self = g_file_read_link("/proc/self/exe", nullptr);
     g_autofree gchar *bin = self ? g_path_get_dirname(self) : nullptr;
-    g_autofree gchar *local_launcher = bin ? g_build_filename(bin, "network", "launch.py", nullptr) : nullptr;
-    const char *launcher = local_launcher && g_file_test(local_launcher, G_FILE_TEST_IS_REGULAR)
-        ? local_launcher : "/usr/libexec/terminal9-network/launch";
-    const char *argv[] = {"/usr/bin/python3", "-I", launcher, sandbox ? "--sandbox" : shell_arg,
-                          startup ? "--rcfile" : nullptr, startup, nullptr};
-
     // Stamp the shell so Terminal9 can identify windows spawned from this pane.
     char **envv = g_get_environ();
     if (endpoint) envv = g_environ_setenv(envv, "TERMINAL9_PANE_SOCKET", endpoint, TRUE);
     if (startup && self)
         envv = g_environ_setenv(envv, "TERMINAL9_HISTORY_BIN", self, TRUE);
     envv = g_environ_setenv(envv, "TERM9_OWNER", g_self_id, TRUE);
+
+    g_autofree gchar *local_launcher = bin ? g_build_filename(bin, "network", "launch.py", nullptr) : nullptr;
+    const char *launcher = local_launcher && g_file_test(local_launcher, G_FILE_TEST_IS_REGULAR)
+        ? local_launcher : "/usr/libexec/terminal9-network/launch";
+    if (!g_file_test(launcher, G_FILE_TEST_IS_REGULAR)) {
+        g_printerr("terminal9[%ld]: network launcher is missing: %s\n",
+                   static_cast<long>(getpid()), launcher);
+        vte_terminal_feed(vte,
+            "Terminal9 network launcher is not installed. Run: sudo make install-network\r\n",
+            -1);
+        g_strfreev(envv);
+        return term;
+    }
+    const char *argv[8] = {"/usr/bin/python3", "-I", launcher};
+    int n = 3;
+    if (mode == PANE_SANDBOX)
+        argv[n++] = "--sandbox";
+    else if (mode == PANE_NETNS) {
+        argv[n++] = "--netns";
+        argv[n++] = shell_arg;
+    } else
+        argv[n++] = shell_arg;
+    if (startup) {
+        argv[n++] = "--rcfile";
+        argv[n++] = startup;
+    }
+    argv[n] = nullptr;
     int lease[2];
     if (pipe2(lease, O_CLOEXEC) != 0) {
         vte_terminal_feed(vte, "Cannot create network policy lease; shell not started.\r\n", -1);
         g_strfreev(envv);
         return term;
     }
-    g_signal_connect(term, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer fd) {
-        close(GPOINTER_TO_INT(fd));
-    }), GINT_TO_POINTER(lease[1]));
+    // Keep BOTH lease fds open until the pane dies: VTE's async spawn may
+    // not have consumed fd_array yet, and closing lease[0] early lets GTK
+    // reuse that fd number — which corrupted the pane-service accept loop.
+    int *lease_fds = g_new(int, 2);
+    lease_fds[0] = lease[0]; lease_fds[1] = lease[1];
+    g_signal_connect(term, "destroy", G_CALLBACK(+[](GtkWidget *, gpointer data) {
+        int *fds = static_cast<int *>(data);
+        close(fds[0]); close(fds[1]); g_free(fds);
+    }), lease_fds);
     const int child_fd = 3;
     vte_terminal_spawn_with_fds_async(
         vte, VTE_PTY_DEFAULT, g_get_home_dir(),
@@ -840,20 +882,21 @@ static GtkWidget *spawn_term(bool sandbox, const char *endpoint)
 
 // a leaf = [header: pane title + close X] over [vte + scrollbar], tagged with "term"
 static void start_pane_service(GtkWidget *leaf, const char *dir, const char *path);
-static GtkWidget *make_leaf(bool sandbox = false)
+static GtkWidget *make_leaf(int mode = PANE_REGULAR)
 {
     g_autofree char *dir = g_dir_make_tmp("terminal9-pane-XXXXXX", nullptr);
     g_autofree char *path = dir ? g_build_filename(dir, "ui", nullptr) : nullptr;
-    GtkWidget *term = spawn_term(sandbox, path);
+    GtkWidget *term = spawn_term(mode, path);
     GtkWidget *leaf = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 
     // slim pane header with close button on the right
     GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_style_context_add_class(gtk_widget_get_style_context(hdr), "panehdr");
     // Terminal output is untrusted; don't copy program-supplied titles into the UI.
-    GtkWidget *title = gtk_label_new(sandbox ? "terminal9 · sandbox" : "terminal9");
+    GtkWidget *title = gtk_label_new(mode == PANE_SANDBOX ? "terminal9 · sandbox"
+                                     : mode == PANE_NETNS ? "terminal9 · netns" : "terminal9");
     g_object_set_data(G_OBJECT(leaf), "title-label", title);
-    g_object_set_data(G_OBJECT(leaf), "sandbox", GINT_TO_POINTER(sandbox));
+    g_object_set_data(G_OBJECT(leaf), "pane-mode", GINT_TO_POINTER(mode));
     gtk_label_set_ellipsize(GTK_LABEL(title), PANGO_ELLIPSIZE_END);
     gtk_widget_set_halign(title, GTK_ALIGN_START);
     gtk_box_pack_start(GTK_BOX(hdr), title, TRUE, TRUE, 4);
@@ -1243,7 +1286,7 @@ static bool pane_confirm(GtkWidget *leaf, const char *question, const char *deta
 static const char *pane_action(GtkWidget *leaf, char op)
 {
     GtkWidget *term = leaf_term(leaf);
-    bool sandbox = g_object_get_data(G_OBJECT(leaf), "sandbox");
+    int mode = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(leaf), "pane-mode"));
     bool privacy = g_object_get_data(G_OBJECT(leaf), "private");
     if (op == '?') return privacy ? "Private output: on" : "Private output: off";
     if (op == 'C') {
@@ -1260,22 +1303,65 @@ static const char *pane_action(GtkWidget *leaf, char op)
                 !pane_confirm(leaf, "Enable private output?",
                     "Existing off-screen scrollback will be discarded. The visible screen stays.")) return "Canceled";
         }
+        if (!on && privacy &&
+            !pane_confirm(leaf, "Disable private output?",
+                "New output will be kept in scrollback and can be scrolled back to."))
+            return "Canceled";
         vte_terminal_set_scrollback_lines(VTE_TERMINAL(term), on ? 0 : SCROLLBACK_LINES);
         g_object_set_data(G_OBJECT(leaf), "private", GINT_TO_POINTER(on));
         auto *label = GTK_LABEL(g_object_get_data(G_OBJECT(leaf),"title-label"));
-        gtk_label_set_text(label, sandbox ? (on ? "terminal9 · sandbox · private" : "terminal9 · sandbox")
-                                          : (on ? "terminal9 · private" : "terminal9"));
+        const char *base = mode == PANE_SANDBOX ? "terminal9 · sandbox"
+                         : mode == PANE_NETNS  ? "terminal9 · netns" : "terminal9";
+        g_autofree gchar *text = g_strdup_printf("%s%s", base, on ? " · private" : "");
+        gtk_label_set_text(label, text);
         return on ? "Private output: on" : "Private output: off";
     }
-    if (op == 'S' && !sandbox &&
-        pane_confirm(leaf, "Replace this pane with a sandbox?",
-            "This closes the current shell and discards its screen. Existing detached jobs are not moved. "
-            "The sandbox starts offline with a temporary workspace; exiting closes the pane.")) {
-        GtkWidget *next = make_leaf(true);
+    if (op == 'N' && mode == PANE_REGULAR &&
+        pane_confirm(leaf, "Move this pane to a private network namespace?",
+            "The pane's shell is replaced. It receives its own network namespace: "
+            "localhost becomes pane-local and network destinations need approval.")) {
+        GtkWidget *next = make_leaf(PANE_NETNS);
         if (!replace_child(gtk_widget_get_parent(leaf), leaf, next)) {
             gtk_widget_destroy(next);
             return "Could not replace pane";
         }
+        // Mark before destroy: the child's exit must not run close_leaf,
+        // which would tear down the whole tab/window on a mode switch.
+        g_object_set_data(G_OBJECT(leaf), "closing", GINT_TO_POINTER(1));
+        gtk_widget_destroy(leaf);
+        gtk_widget_grab_focus(leaf_term(next));
+        return "Private network namespace started";
+    }
+    if (op == 'n') {
+        if (mode != PANE_NETNS) return "This pane is not in a network namespace";
+        if (!pane_confirm(leaf, "Return this pane to the host network?",
+            "The pane's shell is replaced with a regular pane on the host network. "
+            "localhost is the host loopback again; outbound destinations still need approval."))
+            return "Canceled";
+        GtkWidget *next = make_leaf(PANE_REGULAR);
+        if (!replace_child(gtk_widget_get_parent(leaf), leaf, next)) {
+            gtk_widget_destroy(next);
+            return "Could not replace pane";
+        }
+        // Mark before destroy: the child's exit must not run close_leaf,
+        // which would tear down the whole tab/window on a mode switch.
+        g_object_set_data(G_OBJECT(leaf), "closing", GINT_TO_POINTER(1));
+        gtk_widget_destroy(leaf);
+        gtk_widget_grab_focus(leaf_term(next));
+        return "Host network pane started";
+    }
+    if (op == 'S' && mode != PANE_SANDBOX &&
+        pane_confirm(leaf, "Replace this pane with a sandbox?",
+            "This closes the current shell and discards its screen. Existing detached jobs are not moved. "
+            "The sandbox starts offline with a temporary workspace; exiting closes the pane.")) {
+        GtkWidget *next = make_leaf(PANE_SANDBOX);
+        if (!replace_child(gtk_widget_get_parent(leaf), leaf, next)) {
+            gtk_widget_destroy(next);
+            return "Could not replace pane";
+        }
+        // Mark before destroy: the child's exit must not run close_leaf,
+        // which would tear down the whole tab/window on a mode switch.
+        g_object_set_data(G_OBJECT(leaf), "closing", GINT_TO_POINTER(1));
         gtk_widget_destroy(leaf);
         gtk_widget_grab_focus(leaf_term(next));
         return "Sandbox started";
@@ -1414,10 +1500,12 @@ static void close_leaf(GtkWidget *leaf)
     GtkWidget *parent = gtk_widget_get_parent(leaf);
     gint page_num = page ? gtk_notebook_page_num(nb, page) : -1;
 
-    g_print("terminal9: close leaf=%p parent=%s page_idx=%d n_pages=%d\n",
-            (void*)leaf, parent ? G_OBJECT_TYPE_NAME(parent) : "none",
-            page_num, gtk_notebook_get_n_pages(nb));
-    fflush(stdout);
+    if (debug_logging_enabled()) {
+        g_print("terminal9: close leaf=%p parent=%s page_idx=%d n_pages=%d\n",
+                (void*)leaf, parent ? G_OBJECT_TYPE_NAME(parent) : "none",
+                page_num, gtk_notebook_get_n_pages(nb));
+        fflush(stdout);
+    }
 
     gtk_widget_destroy(leaf);
 
@@ -1548,7 +1636,7 @@ static void close_other_windows()
         if (!f)
             continue;
         gboolean ours = fgets(name, sizeof name, f) &&
-                        strncmp(name, "terminal9", 9) == 0;
+                        (strcmp(name, "terminal9\n") == 0 || strcmp(name, "terminal9") == 0);
         fclose(f);
         if (ours)
             kill(pid, SIGTERM);
@@ -1584,7 +1672,7 @@ static void close_child_windows()
         if (!f)
             continue;
         gboolean ours = fgets(name, sizeof name, f) &&
-                        strncmp(name, "terminal9", 9) == 0;
+                        (strcmp(name, "terminal9\n") == 0 || strcmp(name, "terminal9") == 0);
         fclose(f);
         if (!ours)
             continue;
@@ -1708,7 +1796,7 @@ static void about_dialog()
 {
     gtk_show_about_dialog(GTK_WINDOW(app.window),
                           "program-name", "terminal9",
-                          "version", "2.2",
+                          "version", "2.4",
                           "comments", "A VTE-based terminal emulator",
                           nullptr);
 }
@@ -1818,6 +1906,16 @@ static GtkWidget *build_menubar()
     m = submenu(bar, "_Terminal");
     gtk_menu_shell_append(GTK_MENU_SHELL(m), menu_item("_Reset",          G_CALLBACK(+[] { do_reset(FALSE); })));
     gtk_menu_shell_append(GTK_MENU_SHELL(m), menu_item("Reset and _Clear", G_CALLBACK(+[] { do_reset(TRUE); })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), gtk_separator_menu_item_new());
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), menu_item("Move to _Network Namespace", G_CALLBACK(+[] {
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'N');
+    })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), menu_item("Return to _Host Network", G_CALLBACK(+[] {
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'n');
+    })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), menu_item("Replace with _Sandbox", G_CALLBACK(+[] {
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'S');
+    })));
 
     m = submenu(bar, "_Help");
     gtk_menu_shell_append(GTK_MENU_SHELL(m), menu_item("_Shortcuts", G_CALLBACK(shortcuts_dialog)));
@@ -1843,6 +1941,15 @@ static gboolean on_button_press(GtkWidget * /*w*/, GdkEventButton *ev, gpointer 
     })));
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Clear Screen and Scrollback", G_CALLBACK(+[](){
         if (auto *leaf=focused_leaf()) pane_action(leaf,'C');
+    })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Move to Network Namespace", G_CALLBACK(+[](){
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'N');
+    })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Return to Host Network", G_CALLBACK(+[]{
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'n');
+    })));
+    gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Replace with Sandbox", G_CALLBACK(+[](){
+        if (auto *leaf=focused_leaf()) pane_action(leaf,'S');
     })));
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), menu_item("Split Horizontally", G_CALLBACK(split_h)));

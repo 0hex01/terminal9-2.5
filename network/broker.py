@@ -26,6 +26,11 @@ from policy import Gate, RULES, nft
 BASE = Path("/run/terminal9-network")
 
 
+def log(message):
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} terminal9-broker[{os.getpid()}]: {message}",
+          file=sys.stderr, flush=True)
+
+
 def credentials(s):
     return struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
 
@@ -76,18 +81,205 @@ def default_route(family):
     return bool(subprocess.check_output(["/usr/sbin/ip", family, "route", "show", "default"]).strip())
 
 
+def proc_starttime(pid):
+    """Field 22 of /proc/<pid>/stat. Paired with the PID from SO_PEERCRED it
+    identifies one process instance: a recycled PID has a different starttime,
+    so it cannot be filtered by mistake when placed in the pane cgroup."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_bytes()
+        return int(data.rsplit(b")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def sweep_stale_cgroups():
+    """Remove cgroup/nft state orphaned by a crashed cgroup broker. Live panes
+    keep their cgroup (rmdir fails while it has processes) and their table.
+    A pane whose shell just exited can briefly have an empty cgroup; its
+    broker removes the table moments later anyway, so a rare early sweep of
+    that table is harmless — the pane is already gone."""
+    root = Path("/sys/fs/cgroup/terminal9")
+    if root.exists():
+        for child in root.iterdir():
+            try:
+                child.rmdir()
+            except OSError:
+                pass
+    try:
+        out = subprocess.check_output(["/usr/sbin/nft", "-j", "list", "tables"],
+                                      text=True, stderr=subprocess.DEVNULL)
+        tables = json.loads(out).get("nftables", [])
+    except Exception:
+        return
+    for entry in tables:
+        name = entry.get("table", {}).get("name", "")
+        if name.startswith("t9cg_") and not (root / name[5:]).exists():
+            subprocess.run(["/usr/sbin/nft", "delete", "table", "inet", name],
+                           check=False, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+
+
+def run_cgroup(control, lease, pane_pid, pane_start, uid):
+    """Host-network pane: same approve/deny gate, scoped by cgroupv2 match.
+
+    Loopback is exempt so host-local apps (e.g. mixer -> 127.0.0.1) keep
+    working; every other socket owned by the pane's cgroup is queued for
+    approval. Inbound connections to pane listeners are dropped. Note that
+    socket cgroupv2 only matches socket-backed packets.
+    """
+    sweep_stale_cgroups()
+    gate = Gate(control)
+    queue = NetfilterQueue()
+    bound = False
+    for _ in range(16):
+        qnum = secrets.randbelow(60000) + 1024
+        try:
+            queue.bind(qnum, gate.packet, max_len=512, range=128)
+            bound = True
+            break
+        except Exception:
+            continue
+    if not bound:
+        raise RuntimeError("could not bind a NetfilterQueue for the pane")
+    mode_path = None
+    table = None
+    pane_name = None
+    cgname = None
+    clean_shutdown = False
+    try:
+        with tempfile.TemporaryDirectory(prefix="pane-", dir=BASE) as tmp:
+            p = Path(tmp)
+            os.chmod(tmp, 0o711)
+            pane = p.name
+            # Cgroup/table names use underscores so they map 1:1 for sweeping.
+            cgname = pane.replace("-", "_")
+            pane_name = cgname
+            cg_dir = Path("/sys/fs/cgroup/terminal9") / cgname
+            cg_dir.mkdir(parents=True)
+            if proc_starttime(pane_pid) != pane_start:
+                raise RuntimeError("pane process identity changed before cgroup placement")
+            # The peer is launch.py; exec preserves the PID through enter/shell.
+            (cg_dir / "cgroup.procs").write_text(f"{pane_pid}\n")
+            table = f"t9cg_{cgname}"
+            match = f'socket cgroupv2 level 2 "terminal9/{cgname}"'
+            nft(f"""table inet {table} {{
+ chain outbound {{
+  type filter hook output priority filter; policy accept;
+  oifname "lo" accept
+  ct direction reply accept
+  ip6 hoplimit 255 icmpv6 type {{ nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect }} accept
+  {match} meta l4proto {{ tcp, udp, icmp, ipv6-icmp }} queue num {qnum}
+  {match} drop
+ }}
+ chain inbound {{
+  type filter hook input priority filter; policy accept;
+  {match} ct direction reply accept
+  {match} drop
+ }}
+}}""")
+            mode_path = BASE / f"mode-cg-{pane}"
+            with listener(p/"approve", 0) as admin, listener(mode_path, uid) as mode:
+                control.send(json.dumps({"pane": pane, "mode": str(mode_path),
+                                         "sandbox": False, "netns": False}).encode())
+                log(f"cgroup pane ready pane={pane} queue={qnum}")
+                while True:
+                    for event in select.select([lease, control, admin, mode, queue.get_fd()],
+                                               [], [], .25)[0]:
+                        if event == lease:
+                            clean_shutdown = True
+                            return
+                        elif event is control:
+                            msg = control.recv(128)
+                            if not msg:
+                                return
+                            try:
+                                gate.decide(msg.decode("ascii"), False)  # user can deny, never grant
+                            except UnicodeDecodeError:
+                                pass  # malformed token; ignore rather than kill the pane
+                        elif event is mode:
+                            with mode.accept()[0] as client:
+                                client.settimeout(1)
+                                try:
+                                    action = client.recv(16)
+                                    if action == b"stats":
+                                        client.send(json.dumps(gate.stats).encode())
+                                        continue
+                                    if action in (b"enable", b"disable") and credentials(client)[1] == 0:
+                                        gate.set_enabled(action == b"enable")
+                                    elif action != b"status":
+                                        continue
+                                    client.send(b"enabled" if gate.enabled else b"disabled")
+                                except OSError:
+                                    pass
+                        elif event is admin:
+                            with admin.accept()[0] as client:
+                                client.settimeout(1)
+                                if credentials(client)[1] == 0:
+                                    try:
+                                        token = client.recv(96).decode("ascii")
+                                        client.send(b"ok" if gate.decide(token, True) else b"expired")
+                                    except (OSError, UnicodeError):
+                                        pass
+                        else:
+                            queue.run(block=False)
+                    gate.expire()
+    finally:
+        log("cgroup broker shutting down")
+        # On a clean lease close the GUI already destroyed the pane (shell
+        # exited or the leaf was swapped/closed). cgroup.kill would murder
+        # every program the user launched from that pane — cgroup membership
+        # is inherited and survives setsid/daemonizing, so dev servers, IDEs
+        # and helpers all die with the tab. Only fail closed (kill the pane)
+        # when the broker exits abnormally: control loss or an internal error.
+        if pane_name is not None:
+            cg_dir = Path("/sys/fs/cgroup/terminal9") / pane_name
+            if not clean_shutdown:
+                try:
+                    kill = cg_dir / "cgroup.kill"
+                    if kill.exists():
+                        kill.write_text("1")
+                except OSError:
+                    pass
+            for _ in range(30):
+                try:
+                    cg_dir.rmdir()
+                    break
+                except OSError:
+                    time.sleep(.1)
+            try:
+                Path("/sys/fs/cgroup/terminal9").rmdir()
+            except OSError:
+                pass
+        if table is not None:
+            try:
+                subprocess.run(["/usr/sbin/nft", "delete", "table", "inet", table], check=False)
+            except Exception:
+                pass
+        if mode_path is not None:
+            mode_path.unlink(missing_ok=True)
+
+
 def run():
     control = socket.fromfd(0, socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    _, uid, gid = credentials(control)
+    pane_pid, uid, gid = credentials(control)
     control.settimeout(5)
-    msg, fds, flags, _ = control.recvmsg(1, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
+    msg, fds, flags, _ = control.recvmsg(16, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
     sandbox = msg == b"S"
-    if (msg not in (b"L", b"S") or flags & socket.MSG_CTRUNC or len(fds) != 1 or
+    netns_mode = msg == b"I"
+    cgroup_mode = msg[:1] == b"L" and len(msg) == 9
+    if (not (sandbox or netns_mode or cgroup_mode) or flags & socket.MSG_CTRUNC or
+        len(fds) != 1 or
         fds[0][:2] != (socket.SOL_SOCKET, socket.SCM_RIGHTS) or len(fds[0][2]) != 4):
-        raise ValueError("missing pane lease")
+        raise ValueError("invalid pane request")
+    pane_start = struct.unpack("<Q", msg[1:])[0] if cgroup_mode else 0
     lease = struct.unpack("i", fds[0][2])[0]
     if not stat.S_ISFIFO(os.fstat(lease).st_mode) or fcntl.fcntl(lease, fcntl.F_GETFL) & os.O_ACCMODE:
         raise ValueError("invalid pane lease")
+    log(f"broker starting pid={pane_pid} uid={uid} gid={gid} "
+        f"mode={'sandbox' if sandbox else 'netns' if netns_mode else 'cgroup'}")
+    if cgroup_mode:
+        run_cgroup(control, lease, pane_pid, pane_start, uid)
+        return
     # pasta drops to the pane owner before opening its target. Pin the netns
     # in a private mount namespace instead of granting access to root's /proc.
     os.unshare(os.CLONE_NEWNS)
@@ -101,6 +293,7 @@ def run():
     # The bridge starts on the host side and attaches only after the private
     # namespace, its default-drop firewall and NFQUEUE consumer are ready.
     families = [family for family in ("-4", "-6") if default_route(family)]
+    log(f"default routes present: {families or 'none'}")
     if not families and not sandbox:
         raise RuntimeError("host has no default route for the bridge")
     setup, child_link = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -149,6 +342,7 @@ def run():
                 os.waitid(os.P_PID, bridge, os.WEXITED | os.WNOHANG | os.WNOWAIT)):
                 raise RuntimeError("bridge did not install the pane default route")
             time.sleep(.05)
+        log("pane default routes are ready")
         if sandbox:
             nft(block)
         with tempfile.TemporaryDirectory(prefix="pane-", dir=BASE) as tmp:
@@ -156,7 +350,9 @@ def run():
             os.chmod(tmp, 0o711)
             mode_path = BASE / f"mode-{os.stat('/proc/self/ns/net').st_ino}"
             with listener(p/"join", uid) as join, listener(p/"approve", 0) as admin, listener(mode_path, uid) as mode:
-                control.send(json.dumps({"pane": p.name, "mode": str(mode_path), "sandbox": sandbox}).encode())
+                control.send(json.dumps({"pane": p.name, "mode": str(mode_path),
+                                         "sandbox": sandbox, "netns": netns_mode}).encode())
+                log(f"pane ready pane={p.name} mode={mode_path} sandbox={sandbox}")
                 registered = False
                 while True:
                     if os.waitid(os.P_PID, bridge, os.WEXITED | os.WNOHANG | os.WNOWAIT):
@@ -171,7 +367,10 @@ def run():
                             msg = control.recv(128)
                             if not msg:
                                 return
-                            token = msg.decode("ascii")
+                            try:
+                                token = msg.decode("ascii")
+                            except UnicodeDecodeError:
+                                continue
                             if token == net_request:
                                 net_request = None
                             gate.decide(token, False)  # user can deny, never grant
@@ -236,6 +435,7 @@ def run():
                     if net_request and time.monotonic() >= net_deadline:
                         net_request = None
     finally:
+        log("broker shutting down")
         setup.close()
         # Even if a descendant outlives its pane, no bridge or queue consumer
         # remains; the namespace firewall contains no permanent allow rules.
@@ -251,4 +451,8 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    try:
+        run()
+    except Exception as e:
+        log(f"broker failed: {e!r}")
+        raise

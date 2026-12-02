@@ -141,6 +141,11 @@ inline int update(int worker, bool append, const std::string &entry, bool *block
 // Files stay user-owned; the authenticated root worker performs only crypto.
 inline int session() {
     try {
+        // The coprocess shares the pane's foreground process group, so tty
+        // signals (Ctrl+C, Ctrl+\) would otherwise kill it and silently stop
+        // history saving. It exits on stdin EOF / parent death instead.
+        signal(SIGINT, SIG_IGN);
+        signal(SIGQUIT, SIG_IGN);
         require(prctl(PR_SET_DUMPABLE, 0) == 0 && prctl(PR_SET_PDEATHSIG, SIGTERM) == 0);
         std::array<unsigned char, 16> random{};
         require(getrandom(random.data(), random.size(), 0) == static_cast<ssize_t>(random.size()));

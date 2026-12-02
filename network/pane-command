@@ -4,13 +4,13 @@ import socket
 import sys
 
 commands = {"9private": {"on": b"P", "off": b"p", "status": b"?"},
-            "9clear": {"": b"C"}, "9sandbox": {"": b"S"},
+            "9clear": {"": b"C"}, "9sandbox": {"": b"S"}, "9netns": {"": b"N", "on": b"N", "off": b"n"},
             "9sandbox-net": {k: ("net-"+k).encode() for k in ("on", "off", "status")}}
 name = os.path.basename(sys.argv[0])
 args = commands[name]
 action = sys.argv[1] if len(sys.argv) == 2 else ""
 if len(sys.argv) > 2 or action not in args:
-    sys.exit("Usage: " + name + " " + "|".join(args))
+    sys.exit("Usage: " + name + " " + "|".join(a for a in args if a))
 net = name == "9sandbox-net"
 try:
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET if net else socket.SOCK_STREAM) as sock:

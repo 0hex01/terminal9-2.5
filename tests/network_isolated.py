@@ -21,7 +21,7 @@ lease, gui_fd = os.pipe()
 broker = subprocess.Popen([sys.executable, str(ROOT/"network/broker.py")], stdin=other)
 other.close()
 control.settimeout(6)
-control.sendmsg([b"L"], [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array("i",[lease]))])
+control.sendmsg([b"I"], [(socket.SOL_SOCKET,socket.SCM_RIGHTS,array.array("i",[lease]))])
 os.close(lease)
 daemon = child = None
 
