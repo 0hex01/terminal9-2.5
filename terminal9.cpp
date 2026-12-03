@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <dirent.h>
 #include <stdarg.h>
+#include <termios.h>
 #include <unistd.h>
 #include <stdio.h>
 #include "history_store.hpp"
@@ -39,8 +40,8 @@ static gint normal_width = 900, normal_height = 550;
 static double font_scale = 1.0;
 
 // appearance (shared by every pane)
-static GdkRGBA g_fg = {1, 1, 1, 1};
-static GdkRGBA g_bg = {0, 0, 0, 1};
+static GdkRGBA g_fg = {0.9725, 0.8941, 0.3608, 1};   // rgb(248,228,92)
+static GdkRGBA g_bg = {0.0824, 0.5059, 0.1098, 1};   // rgb(21,129,28)
 static char   *g_bgimg = nullptr;   // path to background picture, or nullptr
 static char    g_self_id[32] = "";  // this window's pid, stamped on spawned shells
 static constexpr char EDITOR_ACTIVE[] = "vte.ext.terminal9.editor";
@@ -512,6 +513,42 @@ static PastePolicy paste_policy(const char *text)
     return policy;
 }
 
+// VTE's vte_terminal_paste_text rewrites every LF to CR (pastify_string),
+// which collapses pasted line breaks for apps that distinguish them. For
+// multiline text feed the bytes ourselves instead: real LF wrapped in
+// bracketed-paste markers for raw-mode readers (shells, editors — the
+// markers keep newlines literal instead of executing each line), and plain
+// LF for canonical line readers (cat, python input(), ...) where escape
+// markers would be stored as literal input bytes.
+static gboolean pane_pty_is_raw(VteTerminal *term)
+{
+    VtePty *pty = vte_terminal_get_pty(term);
+    if (!pty) return FALSE;
+    int fd = vte_pty_get_fd(pty);
+    struct termios tio;
+    if (fd < 0 || tcgetattr(fd, &tio) != 0) return FALSE;
+    return (tio.c_lflag & ICANON) == 0;
+}
+
+static void terminal9_paste_text(GtkWidget *widget, const char *text)
+{
+    VteTerminal *term = VTE_TERMINAL(widget);
+    if (!strchr(text, '\n')) {
+        vte_terminal_paste_text(term, text);
+        return;
+    }
+    GString *out = g_string_sized_new(strlen(text) + 16);
+    if (pane_pty_is_raw(term)) {
+        g_string_append(out, "\x1b[200~");
+        g_string_append(out, text);
+        g_string_append(out, "\x1b[201~");
+    } else {
+        g_string_append(out, text);
+    }
+    vte_terminal_feed_child(term, out->str, out->len);
+    g_string_free(out, TRUE);
+}
+
 static void request_paste(GtkWidget *term, GdkAtom selection)
 {
     // The target pane may close while the clipboard owner is responding.
@@ -552,7 +589,7 @@ static void request_paste(GtkWidget *term, GdkAtom selection)
                 g_object_unref(dlg);
                 if (response != GTK_RESPONSE_ACCEPT || !gtk_widget_get_realized(t)) return;
             }
-            vte_terminal_paste_text(VTE_TERMINAL(t), text);
+            terminal9_paste_text(t, text);
         }, target);
 }
 
@@ -670,7 +707,7 @@ static void on_file_drop_received(GtkWidget *term, GdkDragContext *context,
         GtkWidget *window = gtk_widget_get_toplevel(term);
         if (GTK_IS_WINDOW(window))
             gtk_window_present_with_time(GTK_WINDOW(window), time);
-        vte_terminal_paste_text(VTE_TERMINAL(term), text);
+        terminal9_paste_text(term, text);
     }
     gtk_drag_finish(context, accepted, FALSE, time);
 }

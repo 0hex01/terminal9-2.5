@@ -422,7 +422,11 @@ def run():
                                             control.send(json.dumps([net_request, "SANDBOX", "network access", None]).encode())
                                         client.send(b"on" if net_on else b"pending" if net_request else b"off")
                                         continue
-                                    if not sandbox and action in (b"enable", b"disable") and credentials(client)[1] == 0:
+                                    peer_uid = credentials(client)[1]
+                                    # Sandbox panes may toggle their own gate
+                                    # without root; other panes still need uid 0.
+                                    if action in (b"enable", b"disable") and (
+                                            peer_uid == 0 or (sandbox and peer_uid == uid)):
                                         gate.set_enabled(action == b"enable")
                                     elif action != b"status":
                                         continue

@@ -40,6 +40,9 @@ Commands
   9save              Name and keep this sandbox's workspace for later
   9open              Reopen a saved sandbox in this pane
   9delete            Permanently delete a saved sandbox
+  9apt pkg [pkg...]  Download .debs and dependencies into /work/share/apt
+                     (sandbox only; needs network — run 9sandbox-net on first)
+  9install file.deb  Extract a .deb into /work without root (sandbox only)
   9netns             Move this pane into its own network namespace (pasta);
                      127.0.0.1 becomes pane-local, destinations need approval
   9netns off         Return this pane to the host network (regular pane);

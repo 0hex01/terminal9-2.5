@@ -47,7 +47,7 @@ declare -F ble-attach >/dev/null || return
 bleopt complete_auto_complete=1 complete_auto_history=1 complete_auto_menu=0
 bleopt highlight_syntax= highlight_filename= highlight_variable=
 bleopt prompt_eol_mark= exec_errexit_mark= exec_elapsed_mark=
-ble-face auto_complete='fg=244'
+ble-face auto_complete='fg=240'
 
 # Enter submits a complete buffer; unfinished Bash syntax gets another line.
 for _terminal9_map in emacs vi_imap; do

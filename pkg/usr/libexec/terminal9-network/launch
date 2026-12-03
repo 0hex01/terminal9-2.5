@@ -352,6 +352,13 @@ def sandbox_command(mode, ui, workspace=None):
     args += ["--tmpfs", "/etc", "--tmpfs", "/var",
             "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
             "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--dir", "/run",
+            # Read-only host apt metadata so `apt-get --download-only` (via
+            # 9apt) can resolve dependencies inside the sandbox. All three are
+            # optional: missing pieces just make 9apt fail with apt's own
+            # error, never block shell startup.
+            "--ro-bind-try", "/etc/apt", "/etc/apt",
+            "--ro-bind-try", "/var/lib/apt/lists", "/var/lib/apt/lists",
+            "--ro-bind-try", "/var/lib/dpkg/status", "/var/lib/dpkg/status",
             "--ro-bind", mode, "/run/net", "--ro-bind", ui, "/run/ui"]
     for link in ("bin", "sbin", "lib", "lib64"):
         if os.path.exists("/"+link):
@@ -364,6 +371,11 @@ def sandbox_command(mode, ui, workspace=None):
         # not prevent the shell from starting.
         args.extend(["--ro-bind-try", LIB+"/pane-command", "/commands/"+name])
     args.extend(["--ro-bind-try", LIB+"/9install", "/commands/9install"])
+    args.extend(["--ro-bind-try", LIB+"/9apt", "/commands/9apt"])
+    args.extend(["--ro-bind-try", "/usr/local/bin/terminal9-networkctl",
+                 "/commands/terminal9-networkctl"])
+    args.extend(["--ro-bind-try", "/usr/bin/terminal9-networkctl",
+                 "/commands/terminal9-networkctl"])
     args.extend(["--ro-bind-try", LIB+"/terminal9-block", "/commands/terminal9"])
     share_host = os.path.join(workspace, "share") if have_ws else ""
     args.extend(["--setenv", "HOME", "/work", "--setenv", "PATH", "/commands:/bin:/usr/bin",
@@ -374,6 +386,9 @@ def sandbox_command(mode, ui, workspace=None):
                  "--setenv", "TERMINAL9_SHARE_HOST", share_host,
                  "--setenv", "TERMINAL9_WORKSPACE_HOST", workspace or "",
                  "--setenv", "PS1", "sandbox:\\w\\$ ", "--setenv", "TERMINAL9_PANE_SOCKET", "/run/ui",
+                 # The broker's mode socket is bound at /run/net inside the
+                 # sandbox; point the ctl helper at it so `status` works.
+                 "--setenv", "TERMINAL9_MODE_SOCK", "/run/net",
                  "--remount-ro", "/", "--chdir", "/work", "--",
                  "/usr/bin/script", "-qefc", sandbox_banner(has_share) + "exec /bin/bash --noprofile --norc -i",
                  "/dev/null"])

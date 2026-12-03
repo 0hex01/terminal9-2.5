@@ -24,6 +24,11 @@
 - `9install file.deb` inside a sandbox extracts a package payload into
   `/work` without needing root (`dpkg -i` cannot run sandboxed) and lists
   the executables it contains.
+- `9apt pkg [pkg...]` inside a sandbox downloads `.deb` packages and their
+  dependencies into `/work/share/apt` via `apt-get --download-only`,
+  using the host's apt lists bound read-only. Nothing is installed;
+  extract results with `9install`. Requires sandbox network
+  (`9sandbox-net on`).
 - GUI lifecycle logging to `~/.local/state/terminal9/gui.log` for pane
   actions, mode swaps, spawns, and close decisions.
 - Broker lifecycle logging to `/run/terminal9-network/broker.log` and the
@@ -31,6 +36,11 @@
 
 ### Fixed
 
+- Multiline paste no longer collapses line breaks: VTE's paste API rewrites
+  every LF to CR, which mangled pasted text for apps that distinguish them.
+  Terminal9 now feeds multiline pastes itself — real LF wrapped in
+  bracketed-paste markers for raw-mode readers (shells, editors), plain LF
+  for canonical line readers — while single-line pastes keep the VTE path.
 - A pane spawn could kill its lease write end when a previous pane's term
   was destroyed: VTE closes the passed `fd_array` entries after spawning,
   freeing the fd number for reuse by a later pane's `pipe2()`, after which

@@ -19,9 +19,25 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as s:
         s.connect(path)
     except OSError:
         sys.exit("No active Terminal9 broker for this pane.")
-    if struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] != 0:
-        sys.exit("Untrusted Terminal9 broker.")
-    if action != "status" and os.geteuid() != 0:
+    peer_uid = struct.unpack("3i", s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    if peer_uid != 0:
+        # Inside a user namespace (the sandbox), host root is unmapped and
+        # appears as the overflow uid 65534. The mode socket is still the
+        # pane's own broker — its path and ownership are fixed — so accept
+        # the overflow uid only when our uid_map is not the identity map.
+        try:
+            with open("/proc/self/uid_map", encoding="ascii") as f:
+                mapped = f.read().split()
+            in_userns = not (len(mapped) == 3 and mapped[0] == "0"
+                             and mapped[1] == "0" and mapped[2] == "4294967295")
+        except OSError:
+            in_userns = False
+        if not (in_userns and peer_uid == 65534):
+            sys.exit("Untrusted Terminal9 broker.")
+    # Inside a sandbox the pane owner may toggle the gate directly: the
+    # broker accepts the pane uid for sandbox panes (no sudo possible there).
+    in_sandbox = bool(os.environ.get("TERMINAL9_SANDBOX"))
+    if action != "status" and os.geteuid() != 0 and not in_sandbox:
         s.close()
         # sudo's env_reset strips TERMINAL9_MODE_SOCK; pass the resolved
         # socket path through env(1) so the privileged re-exec still finds

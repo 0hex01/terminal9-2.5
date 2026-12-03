@@ -39,6 +39,7 @@ package: network/enter
 	install -Dm755 network/terminal9-networkctl "$(CURDIR)/pkg/usr/local/bin/terminal9-networkctl"
 	install -Dm755 network/pane-command "$(CURDIR)/pkg/usr/libexec/terminal9-network/pane-command"
 	install -Dm755 network/9install "$(CURDIR)/pkg/usr/libexec/terminal9-network/9install"
+	install -Dm755 network/9apt "$(CURDIR)/pkg/usr/libexec/terminal9-network/9apt"
 	install -Dm755 network/terminal9-block "$(CURDIR)/pkg/usr/libexec/terminal9-network/terminal9-block"
 	for name in broker launch approve askpass; do install -Dm755 network/$$name.py "$(CURDIR)/pkg/usr/libexec/terminal9-network/$$name"; done
 	install -Dm644 network/policy.py "$(CURDIR)/pkg/usr/libexec/terminal9-network/policy.py"
@@ -70,7 +71,7 @@ network/enter: network/enter.c
 install-network: network/enter
 	install -Dm755 -o root -g root network/terminal9-networkctl /usr/local/bin/terminal9-networkctl
 	install -d -o root -g root -m755 /usr/libexec/terminal9-network
-	install -m755 -o root -g root network/history-helper network/pane-command network/9install network/terminal9-block /usr/libexec/terminal9-network/
+	install -m755 -o root -g root network/history-helper network/pane-command network/9install network/9apt network/terminal9-block /usr/libexec/terminal9-network/
 	for name in broker launch approve askpass; do install -o root -g root -m755 network/$$name.py /usr/libexec/terminal9-network/$$name; done
 	install -o root -g root -m644 network/policy.py /usr/libexec/terminal9-network/
 	cd /usr/libexec/terminal9-network && /usr/bin/sha256sum history-helper > manifest.sha256 && chmod 0644 manifest.sha256

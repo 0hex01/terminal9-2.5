@@ -105,6 +105,18 @@ The sandbox has no root and never will — that is the point. Consequences:
   the writable `/usr/local` (or `/opt`) tmpfs. Builds also work in `/work`.
 - **`dpkg -i` / `apt install` cannot run** — they require real root and a
   real package database.
+- **`9apt pkg [pkg...]`** downloads packages *and their dependencies* as
+  `.deb` files into `/work/share/apt` using the host's package lists
+  (bound read-only). It never installs anything. Needs network — run
+  `9sandbox-net on` first if the sandbox is offline. Then extract with
+  `9install`:
+
+  ```sh
+  9apt sl
+  9install /work/share/apt/sl_*.deb
+  /work/sl/usr/games/sl
+  ```
+
 - **`9install file.deb`** extracts a package's payload into `/work` without
   root (`dpkg-deb -x`), then lists the executables it contains so you can
   run them by full path. Put the `.deb` in the share folder first, then:
@@ -128,6 +140,8 @@ The sandbox has no root and never will — that is the point. Consequences:
   **private** in the header; the setting is saved in `sandbox.conf`).
 - `9clear` — clear screen and scrollback.
 - `9install` — described above.
+- `9apt pkg [pkg...]` — download `.deb` packages and their dependencies
+  into `/work/share/apt` (needs network; see "Installing software").
 - `9save` — name and keep this sandbox's workspace.
 - `9open` — reopen a saved sandbox in this pane.
 - `9delete` — permanently delete a saved sandbox.

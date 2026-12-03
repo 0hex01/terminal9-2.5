@@ -95,7 +95,8 @@ real host **workspace** under `~/.local/share/terminal9/sandboxes/` backing
 `/work`, `/work/share`, `/usr/local`, `/opt`, and `/srv` — so files and
 installs persist when you `9save` the sandbox and `9open` it later.
 Unsaved workspaces are deleted when the pane closes. Inside the sandbox,
-`9install file.deb` extracts packages without root. The package also
+`9apt pkg` downloads `.deb` packages with dependencies into the share
+folder and `9install file.deb` extracts them without root. The package also
 ships a bundled **example** saved sandbox (open it with `9open`) containing
 a small `sysmon` monitor at `/work/sysmon`. See [SANDBOX.md](SANDBOX.md).
 
